@@ -52,7 +52,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-数据处理工作台_安装程序_v1.47.exe
+数据处理工作台_安装程序_v2.0.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -94,6 +94,7 @@ python tests\test_同时间戳多读数.py
 python tests\test_分类型数据库.py
 python tests\test_历史应答回填.py
 python tests\test_阿里云采集.py
+python tests\test_曲线窗口裁剪.py
 python tests\smoke_主界面.py
 python tests\smoke_项目树.py
 python tests\smoke_导出对话框.py
@@ -107,7 +108,7 @@ python tests\smoke_阿里云采集.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app147 --workpath build_ws147 --specpath build_ws147 ^
+  --distpath dist_app200 --workpath build_ws200 --specpath build_ws200 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -115,18 +116,18 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app147\数据处理工作台\数据处理工作台.exe","dist_app147\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app200\数据处理工作台\数据处理工作台.exe","dist_app200\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v1.47" --distpath dist_setup147 ^
+  --name "数据处理工作台_安装程序_v2.0" --distpath dist_setup200 ^
   packaging\安装器.py
 ```
 
 ## GitHub Release 升级
 
-在 GitHub 仓库 Release 上传 `数据处理工作台_安装程序_*.exe`（或只含程序文件的 `.zip`）。软件右上角「⚙ 设置 → 程序更新」只保留「本地文件更新」和「检测更新」，仓库地址已内置并指向 `youran1234/data-processing-workbench`。升级脚本只替换 `数据处理工作台.exe` 与 `_internal/`，不覆盖数据/配置目录。
+在 GitHub 仓库 Release 上传 `数据处理工作台_安装程序_*.exe`（或只含程序文件的 `.zip`）。软件右上角「⚙ 设置 → 程序更新」只保留「本地文件更新」和「检测更新」，仓库地址已内置并指向 `suspectxyr/data-processing-workbench`。升级脚本只替换 `数据处理工作台.exe` 与 `_internal/`，不覆盖数据/配置目录。
 
 ## 数据与隐私
 
@@ -136,6 +137,7 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 ## 更新记录
 
+- **v2.0（2026-12-28）**：修复实时监测曲线越轴显示：固定显示窗口外的旧数据不再绘制到坐标轴外，也不再参与 Y 轴自动量程和悬停计算；应力/温度曲线与通用传感器曲线统一按时间升序和窗口边界裁剪；新增 `test_曲线窗口裁剪.py` 回归测试。
 - **v1.47（2026-12-25）**：更名为「数据处理工作台」，目录重组为 `src/`、`tests/`、`packaging/`、`docs/`，测试脚本按功能命名；新增「④ 阿里云采集」模块（专用 Chrome 登录会话、设备清单/周期/回溯、并发限速、定时拉取、原始 JSON 留档、分类型入库与去重）；安装器、自升级、快捷方式和说明文档同步改名；`test_阿里云采集.py` 与 `smoke_阿里云采集.py` 覆盖核心流程。
 - **v1.46（2026-12-25）**：历史应答自动回填——修复旧版本因同一时间戳去重导致数据库缺失记录的问题；`connect()` 在迁移后从 `reply` 中补齐缺失样本，`meta.reply_backfill_v1` 保证只回填一次；对应 `test_历史应答回填.py`。
 - **v1.45（2026-12-24）**：主标签精简为「实时监测 / 分析 / 数据库」；文件解析/对比/AI 合并进分析；事件日志移入设置；操作面板移到曲线右侧、收发栏可拖拽；移除 UTC 配置页。

@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v1.47 · 2026-12-25"
+APP_VERSION = "v2.0 · 2026-12-28"
 
 import pandas as pd  # noqa: E402
 
@@ -2242,6 +2242,7 @@ class MonitorTab(ttk.Frame):
         if mins:
             t_end = rows[-1]["ts"]
             rows = [r for r in rows if (t_end - r["ts"]).total_seconds() <= mins * 60]
+        rows.sort(key=lambda r: r["ts"])
         return rows
 
     def on_move(self, ev) -> None:
@@ -2524,6 +2525,8 @@ class MonitorTab(ttk.Frame):
             c.create_text(w / 2, h / 2, text="还没有数据 —— 点右上角「开始采集」",
                           fill=SUB, font=("Microsoft YaHei UI", 12))
             return
+        t0, t1, span = self._axis_span(rows)
+        plot_rows = [r for r in rows if t0 <= r["ts"] <= t1] or rows
         self._refresh_series_controls()
         sel = self._selected_series()
         if not sel:
@@ -2544,10 +2547,10 @@ class MonitorTab(ttk.Frame):
                           fill=SUB, font=("Microsoft YaHei UI", 12))
             return
 
-        fv = [v for d in fsel for r in rows for v in [self._series_value(d, r)]
+        fv = [v for d in fsel for r in plot_rows for v in [self._series_value(d, r)]
               if isinstance(v, (int, float)) and not isinstance(v, bool)
               and v >= MIN_FREQ] or [0, 1]
-        tv = [v for d in tsel for r in rows for v in [self._series_value(d, r)]
+        tv = [v for d in tsel for r in plot_rows for v in [self._series_value(d, r)]
               if isinstance(v, (int, float)) and not isinstance(v, bool)] or [0, 1]
         flo, fhi, fstep = nice_axis(min(fv), max(fv))
         tlo, thi, tstep = nice_axis(min(tv), max(tv), pad=0.15, ticks=4)
@@ -2555,7 +2558,6 @@ class MonitorTab(ttk.Frame):
         has_right = bool(fsel and tsel)
         R = 78 if has_right else 30
         x0, x1, y0, y1 = L, w - R, T, h - B
-        t0, t1, span = self._axis_span(rows)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
@@ -2593,7 +2595,7 @@ class MonitorTab(ttk.Frame):
         self._draw_time_axis(c, t0, t1, px, span, x0, x1, y0, y1, h)
         for d in sel:
             ymap = pyf if d["field"] == "f" else pyt
-            self._plot_series(c, rows, d, ymap, px)
+            self._plot_series(c, plot_rows, d, ymap, px)
         c.create_text(x0 - 8, y0 - 10, text=left_title, anchor="sw",
                       fill=left_color, font=("Microsoft YaHei UI", 9, "bold"))
         if has_right:
@@ -2609,7 +2611,7 @@ class MonitorTab(ttk.Frame):
             c.create_text(lx + 22, y0 - 32, text=d["legend"], anchor="w", fill=SUB,
                           font=("Microsoft YaHei UI", 8))
             lx += max(48, 12 * len(d["legend"]) + 32)
-        self._hover_series(c, rows, sel, px,
+        self._hover_series(c, plot_rows, sel, px,
                            {d["id"]: (pyf if d["field"] == "f" else pyt) for d in sel},
                            x0, x1, y0, y1, t0, span)
 
@@ -2633,14 +2635,16 @@ class MonitorTab(ttk.Frame):
             u = d.get("unit") or ""
             d["axis"] = 1 if (axis_count == 2 and u != units[0]) else 0
 
+        t0, t1, span = self._axis_span(rows)
+        plot_rows = [r for r in rows if t0 <= r["ts"] <= t1] or rows
         vals: dict[int, list[float]] = {0: [], 1: []}
         for d in sel:
-            for r in rows:
+            for r in plot_rows:
                 v = self._series_value(d, r)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     vals[d["axis"]].append(float(v))
         if not vals[0] and not vals[1]:
-            last = rows[-1]
+            last = plot_rows[-1]
             c.create_text(w / 2, h / 2,
                           text=f"{last.get('type_name') or '传感器'}：所选参数没有数值\n"
                                f"{last.get('values') or ''}",
@@ -2664,7 +2668,6 @@ class MonitorTab(ttk.Frame):
         L, T, B = 74, 52, 46
         R = 78 if axis_count == 2 else 30
         x0, x1, y0, y1 = L, w - R, T, h - B
-        t0, t1, span = self._axis_span(rows)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
@@ -2696,7 +2699,7 @@ class MonitorTab(ttk.Frame):
 
         self._draw_time_axis(c, t0, t1, px, span, x0, x1, y0, y1, h)
         for d in sel:
-            self._plot_series(c, rows, d, py0 if d["axis"] == 0 else py1, px)
+            self._plot_series(c, plot_rows, d, py0 if d["axis"] == 0 else py1, px)
         left_title = self._axis_title(sel, 0, units[0] if units else "")
         c.create_text(x0 - 8, y0 - 10, text=left_title or "数值", anchor="sw",
                       fill=INK, font=("Microsoft YaHei UI", 9, "bold"))
@@ -2712,7 +2715,7 @@ class MonitorTab(ttk.Frame):
             c.create_text(lx + 22, y0 - 32, text=d["label"], anchor="w", fill=SUB,
                           font=("Microsoft YaHei UI", 8))
             lx += max(70, 12 * len(d["label"]) + 34)
-        self._hover_series(c, rows, sel, px,
+        self._hover_series(c, plot_rows, sel, px,
                            {d["id"]: (py0 if d["axis"] == 0 else py1) for d in sel},
                            x0, x1, y0, y1, t0, span)
 
