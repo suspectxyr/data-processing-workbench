@@ -52,7 +52,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-数据处理工作台_安装程序_v2.0.exe
+DataProcessingWorkbench_Setup_v2.0.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
