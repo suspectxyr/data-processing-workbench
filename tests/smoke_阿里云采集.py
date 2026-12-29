@@ -138,10 +138,81 @@ try:
         assert getattr(tab, "_login_dialog", None) is None
     finally:
         tab.aliyun.login = orig_login
+
+    # v2.2：登录后进入手机短信验证码阶段：发送验证码、提交 6 位验证码
+    orig_send = tab.aliyun.send_login_sms
+    orig_verify = tab.aliyun.verify_login_sms
+    seen_sms = {"send": 0, "code": None}
+    def _fake_login_sms(username, password, account_type="ram"):
+        return {"ok": False, "sms_required": True, "href": "https://signin.aliyun.com/x/login.htm"}
+    def _fake_send_sms():
+        seen_sms["send"] += 1
+        return {"ok": True, "message": "验证码已发送到手机，请查收短信并在 5 分钟内输入 6 位验证码"}
+    def _fake_verify_sms(code):
+        seen_sms["code"] = code
+        return {"ok": True, "already": False, "href": "https://iot.console.aliyun.com/"}
+    tab.aliyun.login = _fake_login_sms
+    tab.aliyun.send_login_sms = _fake_send_sms
+    tab.aliyun.verify_login_sms = _fake_verify_sms
+    try:
+        tab._on_open_login()
+        app.update()
+        dlg3 = tab._login_dialog
+        assert dlg3 is not None and dlg3.winfo_exists()
+        entries = [w for w in _walk_all(dlg3) if w.winfo_class() == "Entry"]
+        assert len(entries) >= 3, len(entries)
+        entries[0].insert(0, "user@example.onaliyun.com")
+        entries[1].insert(0, "temporary-secret")
+        login_btn = next(w for w in _walk_all(dlg3)
+                         if isinstance(w, (tk.Button, ttk.Button))
+                         and str(w.cget("text")) == "登录")
+        login_btn.invoke()
+        deadline = time.time() + 3.0
+        while (time.time() < deadline
+               and tab.var_login_status.get() != "需要手机短信验证码"):
+            app.update()
+            time.sleep(0.02)
+        app.update()
+        assert tab.var_login_status.get() == "需要手机短信验证码", tab.var_login_status.get()
+        assert tab._login_dialog is dlg3 and dlg3.winfo_exists()
+        assert str(entries[0].cget("state")) == "disabled"
+        assert str(entries[1].cget("state")) == "disabled"
+        assert entries[2].winfo_ismapped(), "短信验证码输入框应显示"
+        submit_btn = next(w for w in _walk_all(dlg3)
+                          if isinstance(w, (tk.Button, ttk.Button))
+                          and str(w.cget("text")) == "提交验证码")
+        send_btn = next(w for w in _walk_all(dlg3)
+                        if isinstance(w, (tk.Button, ttk.Button))
+                        and str(w.cget("text")) == "发送验证码")
+        send_btn.invoke()
+        deadline = time.time() + 3.0
+        while (time.time() < deadline
+               and tab.var_login_status.get() != "验证码已发送，请查收手机短信"):
+            app.update()
+            time.sleep(0.02)
+        app.update()
+        assert seen_sms["send"] == 1, seen_sms
+        assert tab.var_login_status.get() == "验证码已发送，请查收手机短信", tab.var_login_status.get()
+        entries[2].insert(0, "123456")
+        submit_btn.invoke()
+        deadline = time.time() + 3.0
+        while (time.time() < deadline
+               and (getattr(tab, "_login_dialog", None) is not None)):
+            app.update()
+            time.sleep(0.02)
+        app.update()
+        assert seen_sms["code"] == "123456", seen_sms
+        assert tab.var_login_status.get() == "登录成功，可以开始拉取", tab.var_login_status.get()
+        assert getattr(tab, "_login_dialog", None) is None
+    finally:
+        tab.aliyun.login = orig_login
+        tab.aliyun.send_login_sms = orig_send
+        tab.aliyun.verify_login_sms = orig_verify
     print("tab:", tabs)
     print("tree:", tab.tree.item(kids[0], "values"))
     print("projects:", [p.get("name") for p in app.project_store.projects])
     print("SMOKE v21 login dialog OK")
+    print("SMOKE v22 sms login dialog OK")
 finally:
     try:
         app._on_close()

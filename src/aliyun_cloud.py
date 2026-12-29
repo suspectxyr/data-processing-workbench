@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.1）。
+"""阿里云物联网平台日志拉取（v2.2）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态，**不保存**账号密码/令牌到配置；
+支持登录后手机短信验证码：软件内点击发送验证码并提交 6 位验证码完成登录。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 解析后写入独立项目「阿里云采集」的分类型样本表。
 """
@@ -402,6 +403,7 @@ class AliyunGateway:
         self._template: dict | None = None
         self._page_url = ""
         self._last_req = 0.0
+        self._sms_frame_id: str | None = None
 
     # ---- Chrome / CDP management ----
     def _base(self) -> str:
@@ -680,7 +682,7 @@ class AliyunGateway:
             "const out=[];"
             "const sels='[role=\"alert\"],.next-message,.next-message-content,.next-form-item-help,"
             ".fm-error,.error,[class*=\"error\"],[class*=\"Error\"]';"
-            "const words=new RegExp('错误|失败|无效|不匹配|不正确|不存在|过期|锁定|格式|不能为空|请输入|请检查|验证码|安全验证|异常|已禁用|被禁用');"
+            "const words=new RegExp('错误|失败|无效|不匹配|不正确|不存在|过期|锁定|格式|不能为空|请输入|请检查|验证码|安全验证|异常|已禁用|被禁用|上限|频繁|限制|次数|重试');"
             "const infoCls=new RegExp('next-message-(notice|success|info)');"
             "for(const el of document.querySelectorAll(sels)){"
             "const r=el.getBoundingClientRect();"
@@ -689,8 +691,12 @@ class AliyunGateway:
             "if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity||'1')===0) continue;"
             "const cls=String(el.className||'');"
             "if(infoCls.test(cls)) continue;"
+            "if(el.closest('.next-message-notice,.next-message-success,.next-message-info')) continue;"
             "const t=(el.innerText||'').trim().replace(/\\s+/g,' ');"
             "if(!t||t.length>260) continue;"
+            "if(/您的账号开启了(手机|邮箱)验证|开启了手机验证|开启了邮箱验证/.test(t)) continue;"
+            "if(/获取验证码/.test(t)&&/不能为空/.test(t)) continue;"
+            "if(/^(验证码|获取验证码|提交验证|安全认证|验证安全手机|安全手机|手机号码)$/.test(t)) continue;"
             "if(!words.test(t)) continue;"
             "if(!out.includes(t)) out.push(t);"
             "}"
@@ -712,6 +718,67 @@ class AliyunGateway:
             "return true;"
             "}"
             "return false;"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_sms_visible() -> str:
+        sel = 'input[placeholder="请输入 6 位数字验证码"]'
+        return (
+            "(() => {"
+            f"const inp=document.querySelector({json.dumps(sel)});"
+            "if(!inp) return false;"
+            "const r=inp.getBoundingClientRect();"
+            "if(r.width<=0||r.height<=0) return false;"
+            "const cs=getComputedStyle(inp);"
+            "if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity||'1')===0) return false;"
+            "return true;"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_click_sms_send() -> str:
+        sel = 'input[placeholder="请输入 6 位数字验证码"]'
+        return (
+            "(() => {"
+            f"const inp=document.querySelector({json.dumps(sel)});"
+            "const r=inp?inp.getBoundingClientRect():null;"
+            "if(!inp||!r||r.width<=0||r.height<=0) return JSON.stringify({ok:false,reason:'未找到手机验证码页面'});"
+            "const vis=b=>{const x=b.getBoundingClientRect();if(x.width<=0||x.height<=0) return false;"
+            "const cs=getComputedStyle(b);return cs.display!=='none'&&cs.visibility!=='hidden';};"
+            "const btns=[...document.querySelectorAll('button')].filter(vis);"
+            "const b=btns.find(x=>/获取验证码/.test(x.innerText||''))||btns.find(x=>/后可重新发送/.test(x.innerText||''));"
+            "if(!b) return JSON.stringify({ok:false,reason:'未找到发送验证码按钮'});"
+            "const t=(b.innerText||'').trim();"
+            "if(b.disabled||/后可重新发送/.test(t)) return JSON.stringify({ok:false,reason:'请等待 '+t.replace(/后可重新发送/,'')+' 后重新发送验证码'});"
+            "b.click();return JSON.stringify({ok:true});"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_sms_send_feedback() -> str:
+        return (
+            "(() => {"
+            "const vis=el=>{const r=el.getBoundingClientRect();if(r.width<=0||r.height<=0) return false;"
+            "const cs=getComputedStyle(el);return cs.display!=='none'&&cs.visibility!=='hidden'&&parseFloat(cs.opacity||'1')!==0;};"
+            "let toast=false;"
+            "for(const el of document.querySelectorAll('.next-message,.next-message-content')){"
+            "if(!vis(el)) continue;"
+            "if(/验证码发送成功/.test(el.innerText||'')){toast=true;break;}"
+            "}"
+            "const b=[...document.querySelectorAll('button')].find(x=>vis(x)&&/获取验证码|后可重新发送/.test(x.innerText||''));"
+            "return JSON.stringify({toast:toast,text:b?(b.innerText||'').trim():'',disabled:b?!!b.disabled:false});"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_click_sms_submit() -> str:
+        return (
+            "(() => {"
+            "const vis=el=>{const r=el.getBoundingClientRect();if(r.width<=0||r.height<=0) return false;"
+            "const cs=getComputedStyle(el);return cs.display!=='none'&&cs.visibility!=='hidden';};"
+            "const b=[...document.querySelectorAll('button')].find(x=>vis(x)&&/提交验证/.test(x.innerText||''));"
+            "if(!b||b.disabled) return false; b.click(); return true;"
             "})()"
         )
 
@@ -750,6 +817,29 @@ class AliyunGateway:
             except Exception:
                 pass
         return False
+
+    def _find_sms_frame(self, frame_ids: tuple[str, ...] = ()) -> str | None:
+        """返回当前显示手机短信验证码表单的 frameId。"""
+        for fid in frame_ids:
+            try:
+                if self._eval_frame(fid, self._js_sms_visible(), timeout=5.0):
+                    return fid
+            except Exception:
+                pass
+        try:
+            frames = self._frame_tree()
+        except Exception:
+            frames = []
+        for fr in frames:
+            fid = str(fr.get("id") or "")
+            if not fid or fid in frame_ids:
+                continue
+            try:
+                if self._eval_frame(fid, self._js_sms_visible(), timeout=5.0):
+                    return fid
+            except Exception:
+                continue
+        return None
 
     def _navigate(self, url: str, timeout: float = 25.0) -> dict:
         if self._cdp is None:
@@ -924,7 +1014,8 @@ class AliyunGateway:
         return False
 
     def _await_login_result(self, frame_ids: tuple[str, ...] = (),
-                            timeout: float = 30.0) -> dict:
+                            timeout: float = 30.0, detect_sms: bool = True,
+                            timeout_msg: str | None = None) -> dict:
         deadline = time.monotonic() + timeout
         probe_after = time.monotonic() + 5.0
         probed = False
@@ -933,6 +1024,10 @@ class AliyunGateway:
             href = str(info.get("href") or "")
             if self._is_console_url(href):
                 return info
+            if detect_sms:
+                sms_fid = self._find_sms_frame(frame_ids)
+                if sms_fid:
+                    return {"sms_required": True, "frame_id": sms_fid, "href": href}
             err = self._login_error_text(frame_ids)
             if err:
                 raise CloudError(f"阿里云登录失败：{err}")
@@ -950,7 +1045,7 @@ class AliyunGateway:
                 except Exception:
                     pass
             time.sleep(0.4)
-        raise CloudError("阿里云登录超时，请检查账号密码或网络（若需要短信/扫码/验证码，请稍后重试）")
+        raise CloudError(timeout_msg or "阿里云登录超时，请检查账号密码或网络（若需要短信/扫码/验证码，请稍后重试）")
 
     def login(self, username: str, password: str, account_type: str = "ram") -> dict:
         """在后台无界面 Chrome 中填写账号密码登录阿里云。
@@ -969,6 +1064,7 @@ class AliyunGateway:
             raise CloudError("请输入阿里云密码")
         with self._lock:
             self._attach()
+            self._sms_frame_id = None
             info = self._navigate(self._target_url())
             if self._is_console_url(str(info.get("href") or "")):
                 self._template = None
@@ -997,7 +1093,11 @@ class AliyunGateway:
                 )
                 if not clicked:
                     raise CloudError("未能点击阿里云主账号登录按钮，请稍后重试")
-                self._await_login_result((frame_id,), timeout=30.0)
+                res = self._await_login_result((frame_id,), timeout=30.0)
+                if (res or {}).get("sms_required"):
+                    self._sms_frame_id = str(res.get("frame_id") or "") or frame_id
+                    self._template = None
+                    return {"ok": False, "sms_required": True, "href": str(res.get("href") or "")}
             else:
                 url = RAM_LOGIN_URL + "?callback=" + urllib.parse.quote(self._target_url(), safe="")
                 info = self._navigate(url, timeout=30.0)
@@ -1027,7 +1127,11 @@ class AliyunGateway:
                     frame_id, self._js_click('button[data-testid="login-submit"]'), timeout=8.0,
                 ):
                     raise CloudError("未能点击阿里云 RAM 登录按钮")
-                self._await_login_result((frame_id,), timeout=30.0)
+                res = self._await_login_result((frame_id,), timeout=30.0)
+                if (res or {}).get("sms_required"):
+                    self._sms_frame_id = str(res.get("frame_id") or "") or frame_id
+                    self._template = None
+                    return {"ok": False, "sms_required": True, "href": str(res.get("href") or "")}
             info = self._navigate(self._target_url(), timeout=35.0)
             href = str(info.get("href") or "")
             if not self._is_console_url(href):
@@ -1037,6 +1141,79 @@ class AliyunGateway:
                         raise CloudError(f"阿里云登录失败：{err}")
                     raise CloudError("阿里云登录未完成，请检查账号、密码或是否需要短信/扫码/验证码等安全验证")
                 raise CloudError(f"阿里云登录后未进入控制台：{href[:120]}")
+            self._template = None
+            self._refresh_template()
+            return {"ok": True, "already": False, "href": href}
+
+    def send_login_sms(self) -> dict:
+        """在已处于短信验证阶段的登录页点击「获取验证码」。"""
+        with self._lock:
+            frame_id = self._sms_frame_id
+            if not frame_id:
+                raise CloudError("当前没有等待短信验证码的阿里云登录，请先输入账号密码登录")
+            if not self._find_sms_frame((frame_id,)):
+                self._sms_frame_id = None
+                raise CloudError("阿里云短信验证页面已失效，请重新输入账号密码登录")
+            try:
+                raw = self._eval_frame(frame_id, self._js_click_sms_send(), timeout=8.0)
+                clicked = json.loads(raw or "{}")
+            except CloudError:
+                raise
+            except Exception as exc:
+                raise CloudError(f"点击发送验证码失败：{exc}") from exc
+            if not clicked.get("ok"):
+                raise CloudError(str(clicked.get("reason") or "未能发送验证码，请稍后重试"))
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                err = self._login_error_text((frame_id,))
+                if err:
+                    raise CloudError(f"发送验证码失败：{err}")
+                if self._login_captcha_visible((frame_id,)):
+                    raise CloudError("发送验证码需要图形验证码或其他安全验证，当前无法自动完成")
+                try:
+                    fb = json.loads(self._eval_frame(
+                        frame_id, self._js_sms_send_feedback(), timeout=5.0
+                    ) or "{}")
+                except Exception:
+                    fb = {}
+                if fb.get("toast") or "后可重新发送" in str(fb.get("text") or ""):
+                    return {"ok": True, "message": "验证码已发送到手机，请查收短信并在 5 分钟内输入 6 位验证码"}
+                time.sleep(0.35)
+            return {"ok": True, "message": "已请求发送验证码，请查收手机短信（有效期 5 分钟）"}
+
+    def verify_login_sms(self, code: str) -> dict:
+        """填写手机收到的 6 位验证码并提交「提交验证」。"""
+        code = re.sub(r"\s+", "", str(code or ""))
+        if not re.fullmatch(r"\d{6}", code):
+            raise CloudError("请输入 6 位数字验证码")
+        with self._lock:
+            frame_id = self._sms_frame_id
+            if not frame_id:
+                raise CloudError("当前没有等待短信验证码的阿里云登录，请先输入账号密码登录")
+            if not self._find_sms_frame((frame_id,)):
+                self._sms_frame_id = None
+                raise CloudError("阿里云短信验证页面已失效，请重新输入账号密码登录")
+            sel = 'input[placeholder="请输入 6 位数字验证码"]'
+            try:
+                filled = self._eval_frame(frame_id, self._js_fill(sel, code), timeout=8.0)
+            except Exception as exc:
+                raise CloudError(f"填写短信验证码失败：{exc}") from exc
+            if not filled:
+                raise CloudError("未能填写短信验证码，验证页面可能已失效，请重新登录")
+            try:
+                clicked = self._eval_frame(frame_id, self._js_click_sms_submit(), timeout=8.0)
+            except Exception as exc:
+                raise CloudError(f"提交短信验证码失败：{exc}") from exc
+            if not clicked:
+                raise CloudError("未能点击「提交验证」按钮，请检查验证码后重试")
+            info = self._await_login_result(
+                (frame_id,), timeout=30.0, detect_sms=False,
+                timeout_msg="验证码验证超时，请检查验证码或网络后重试",
+            )
+            href = str(self._navigate(self._target_url(), timeout=35.0).get("href") or "")
+            if not self._is_console_url(href):
+                raise CloudError("阿里云短信验证已提交，但尚未进入控制台，请稍后重试")
+            self._sms_frame_id = None
             self._template = None
             self._refresh_template()
             return {"ok": True, "already": False, "href": href}
@@ -1705,6 +1882,20 @@ class AliyunCollector:
         res = gw.login(username, password, account_type=account_type)
         if res.get("ok"):
             self.add_event("阿里云后台登录成功" if not res.get("already") else "阿里云已处于登录状态")
+        return res
+
+    def send_login_sms(self) -> dict:
+        gw = self._get_gateway()
+        res = gw.send_login_sms()
+        if res.get("ok"):
+            self.add_event("阿里云短信验证码已发送到手机")
+        return res
+
+    def verify_login_sms(self, code: str) -> dict:
+        gw = self._get_gateway()
+        res = gw.verify_login_sms(code)
+        if res.get("ok"):
+            self.add_event("阿里云短信验证登录成功")
         return res
 
     def open_login(self) -> dict:

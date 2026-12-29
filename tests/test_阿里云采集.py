@@ -251,6 +251,92 @@ def main():
     check("login event recorded", any("后台登录成功" in e["text"] for e in coll2.snapshot()["events"]))
     coll2.shutdown()
 
+    # 5.6) v2.2 登录后手机短信验证码：网关校验、收集器转发、短信页识别
+    sg = ac.AliyunGateway(ac.default_config())
+    sms_errs = []
+    try:
+        sg.send_login_sms()
+    except ac.CloudError as exc:
+        sms_errs.append(str(exc))
+    for bad_code in ("", "12345", "1234567", "abcdef"):
+        try:
+            sg.verify_login_sms(bad_code)
+        except ac.CloudError as exc:
+            sms_errs.append(str(exc))
+    check("sms stage validation", len(sms_errs) == 5
+          and all("短信" in x or "验证码" in x for x in sms_errs), sms_errs)
+    check("sms js helpers", "input[placeholder=" in sg._js_sms_visible()
+          and "提交验证" in sg._js_click_sms_submit()
+          and "获取验证码" in sg._js_click_sms_send())
+
+    class SmsLoginGw(FakeGw):
+        def __init__(self):
+            super().__init__()
+            self.login_args = None
+            self.sent = 0
+            self.code = None
+        def login(self, username, password, account_type="ram"):
+            self.login_args = (username, password, account_type)
+            return {"ok": False, "sms_required": True, "href": "https://signin.aliyun.com/x/login.htm"}
+        def send_login_sms(self):
+            self.sent += 1
+            return {"ok": True, "message": "验证码已发送"}
+        def verify_login_sms(self, code):
+            self.code = code
+            return {"ok": True, "already": False, "href": "https://iot.console.aliyun.com/"}
+    sms_gw = SmsLoginGw()
+    coll3 = ac.AliyunCollector(app_dir, gateway_factory=lambda _c: sms_gw)
+    r_login2 = coll3.login("user@example.onaliyun.com", "secret", "ram")
+    check("sms login result forwarded", r_login2.get("sms_required") is True
+          and sms_gw.login_args == ("user@example.onaliyun.com", "secret", "ram"), r_login2)
+    check("sms send forwarded", coll3.send_login_sms().get("ok") and sms_gw.sent == 1)
+    check("sms verify forwarded", coll3.verify_login_sms("123456").get("ok") and sms_gw.code == "123456")
+    events3 = [e["text"] for e in coll3.snapshot()["events"]]
+    check("sms events recorded", any("短信验证码已发送" in e for e in events3)
+          and any("短信验证登录成功" in e for e in events3), events3[-4:])
+    coll3.shutdown()
+
+    class SmsLoginProbe(ac.AliyunGateway):
+        def _attach(self):
+            pass
+        def _navigate(self, url, timeout=30.0):
+            self._nav_count = getattr(self, "_nav_count", 0) + 1
+            if self._nav_count <= 2:
+                return {"href": "https://signin.aliyun.com/x/login.htm"}
+            return {"href": "https://iot.console.aliyun.com/"}
+        def _is_console_url(self, url):
+            return str(url).startswith("https://iot.console.aliyun.com")
+        def _find_frame(self, js, frames=(), timeout=15.0):
+            return "frame-1"
+        def _eval_frame(self, frame_id, js, timeout=8.0):
+            return True
+        def _wait_ram_password(self, frame_id, timeout=20.0):
+            return True
+        def _await_login_result(self, frame_ids=(), timeout=30.0, **kw):
+            if kw.get("detect_sms", True):
+                return {"sms_required": True, "frame_id": "frame-1",
+                        "href": "https://signin.aliyun.com/x/login.htm"}
+            return {"href": "https://iot.console.aliyun.com/"}
+        def _refresh_template(self):
+            self._template = None
+        def _find_sms_frame(self, frame_ids=()):
+            return "frame-1"
+        def _login_error_text(self, frame_ids=()):
+            return ""
+        def _login_captcha_visible(self, frame_ids=()):
+            return False
+    probe = SmsLoginProbe(ac.default_config())
+    res_probe = probe.login("user@example.onaliyun.com", "secret", "ram")
+    check("login enters sms stage", res_probe.get("sms_required") is True
+          and probe._sms_frame_id == "frame-1", res_probe)
+    res_verify = probe.verify_login_sms("123456")
+    check("sms verify completes login", res_verify.get("ok") is True
+          and probe._sms_frame_id is None, res_verify)
+    probe2 = SmsLoginProbe(ac.default_config())
+    probe2._location = lambda: {"href": "https://signin.aliyun.com/x/login.htm"}
+    aw = probe2._await_login_result(("frame-1",), timeout=1.0, detect_sms=True)
+    check("await detects sms page", aw.get("sms_required") is True and aw.get("frame_id") == "frame-1", aw)
+
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)
     check("config persisted devices", len(cfg3["devices"]) == 1

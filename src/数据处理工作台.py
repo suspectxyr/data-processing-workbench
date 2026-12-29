@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.1 · 2026-12-29"
+APP_VERSION = "v2.2 · 2026-12-29"
 
 import pandas as pd  # noqa: E402
 
@@ -8235,9 +8235,10 @@ class CloudTab(ttk.Frame):
 
         user_var = tk.StringVar()
         pwd_var = tk.StringVar()
+        sms_var = tk.StringVar()
         kind_var = tk.StringVar(value="ram")
         status_var = tk.StringVar(value="请输入账号和密码。登录在后台无界面完成，不会打开浏览器。")
-        state = {"busy": False, "closed": False}
+        state = {"busy": False, "closed": False, "sms": False}
 
         def close_dialog() -> None:
             if state["closed"]:
@@ -8245,6 +8246,7 @@ class CloudTab(ttk.Frame):
             state["closed"] = True
             try:
                 pwd_var.set("")
+                sms_var.set("")
             except Exception:
                 pass
             try:
@@ -8262,8 +8264,9 @@ class CloudTab(ttk.Frame):
                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
         tk.Label(
             dlg,
-            text="密码只用于本次登录，不保存到配置或日志。若账号需要短信、扫码、图形验证码"
-                 "或其他二次验证，将无法在此自动完成。",
+            text="密码只用于本次登录，不保存到配置或日志。若账号登录后需要手机短信验证，"
+                 "可在本窗口点击「发送验证码」并输入 6 位验证码；扫码、虚拟 MFA 或图形验证码"
+                 "暂不支持。",
             bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8),
             wraplength=500, justify="left",
         ).pack(anchor="w", padx=18, pady=(0, 8))
@@ -8274,12 +8277,13 @@ class CloudTab(ttk.Frame):
                  width=10, anchor="e").grid(row=0, column=0, sticky="e", padx=(0, 6), pady=4)
         type_row = tk.Frame(form, bg=BG)
         type_row.grid(row=0, column=1, sticky="w")
-        tk.Radiobutton(type_row, text="RAM 用户", variable=kind_var, value="ram",
-                       bg=BG, activebackground=BG, selectcolor="white", font=UI
-                       ).pack(side="left")
-        tk.Radiobutton(type_row, text="主账号", variable=kind_var, value="main",
-                       bg=BG, activebackground=BG, selectcolor="white", font=UI
-                       ).pack(side="left", padx=(14, 0))
+        rb_ram = tk.Radiobutton(type_row, text="RAM 用户", variable=kind_var, value="ram",
+                                bg=BG, activebackground=BG, selectcolor="white", font=UI)
+        rb_ram.pack(side="left")
+        rb_main = tk.Radiobutton(type_row, text="主账号", variable=kind_var, value="main",
+                                 bg=BG, activebackground=BG, selectcolor="white", font=UI)
+        rb_main.pack(side="left", padx=(14, 0))
+        type_btns = (rb_ram, rb_main)
 
         tk.Label(form, text="阿里云账号", bg=BG, fg=INK, font=UI,
                  width=10, anchor="e").grid(row=1, column=0, sticky="e", padx=(0, 6), pady=4)
@@ -8292,6 +8296,17 @@ class CloudTab(ttk.Frame):
         pwd_ent = tk.Entry(form, textvariable=pwd_var, width=44, font=UI, show="•",
                            relief="solid", bd=1, bg="white")
         pwd_ent.grid(row=2, column=1, sticky="w", pady=4)
+
+        sms_row = tk.Frame(form, bg=BG)
+        sms_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+        tk.Label(sms_row, text="验证码", bg=BG, fg=INK, font=UI,
+                 width=10, anchor="e").pack(side="left", padx=(0, 6))
+        sms_ent = tk.Entry(sms_row, textvariable=sms_var, width=20, font=UI,
+                           relief="solid", bd=1, bg="white")
+        sms_ent.pack(side="left", padx=(0, 6))
+        btn_sms = ttk.Button(sms_row, text="发送验证码", command=lambda: send_sms())
+        btn_sms.pack(side="left")
+        sms_row.grid_remove()
 
         tk.Label(
             dlg,
@@ -8310,9 +8325,103 @@ class CloudTab(ttk.Frame):
         btn_ok = ttk.Button(btns, text="登录")
         btn_ok.pack(side="right")
 
+        def set_busy(busy: bool) -> None:
+            state["busy"] = busy
+            if state["closed"]:
+                return
+            flag = "disabled" if busy else "normal"
+            btn_ok.configure(state=flag)
+            btn_cancel.configure(state=flag)
+            if state["sms"]:
+                btn_sms.configure(state=flag)
+
+        def fit_dialog() -> None:
+            try:
+                dlg.update_idletasks()
+                w = max(560, dlg.winfo_reqwidth())
+                h = dlg.winfo_reqheight()
+                dlg.geometry(f"{w}x{h}+{dlg.winfo_x()}+{dlg.winfo_y()}")
+            except Exception:
+                pass
+
+        def finish_ok(text: str) -> None:
+            try:
+                pwd_var.set("")
+                sms_var.set("")
+            except Exception:
+                pass
+            self.var_login_status.set(text)
+            if not state["closed"]:
+                state["busy"] = False
+                status_var.set(text)
+                close_dialog()
+
+        def enter_sms_stage() -> None:
+            if state["closed"]:
+                return
+            state["sms"] = True
+            state["busy"] = False
+            try:
+                pwd_var.set("")
+            except Exception:
+                pass
+            user_ent.configure(state="disabled")
+            pwd_ent.configure(state="disabled")
+            for rb in type_btns:
+                rb.configure(state="disabled")
+            sms_row.grid()
+            btn_ok.configure(text="提交验证码")
+            set_busy(False)
+            status_lbl.configure(fg=INK)
+            status_var.set("该账号需要手机短信验证：请点击「发送验证码」，"
+                           "输入手机收到的 6 位数字验证码后点击「提交验证码」。")
+            self.var_login_status.set("需要手机短信验证码")
+            fit_dialog()
+            sms_ent.focus_set()
+
         def submit(_event=None) -> None:
             if state["busy"] or state["closed"]:
                 return
+            if state["sms"]:
+                code = "".join(sms_var.get().split())
+                if len(code) != 6 or not code.isdigit():
+                    status_lbl.configure(fg="#B3261E")
+                    status_var.set("请输入 6 位数字验证码。")
+                    sms_ent.focus_set()
+                    return
+                set_busy(True)
+                status_lbl.configure(fg=SUB)
+                status_var.set("正在提交短信验证码，请稍候…")
+                self.var_login_status.set("正在提交短信验证码…")
+
+                def sms_task() -> None:
+                    try:
+                        res = self.aliyun.verify_login_sms(code)
+                    except Exception as exc:
+                        err = str(exc) or "验证失败"
+
+                        def sms_failed() -> None:
+                            self.var_login_status.set(f"未通过：{err}")
+                            if state["closed"]:
+                                return
+                            try:
+                                sms_var.set("")
+                                set_busy(False)
+                                status_lbl.configure(fg="#B3261E")
+                                status_var.set(f"验证失败：{err}")
+                                sms_ent.focus_set()
+                            except Exception:
+                                pass
+
+                        self._ui(sms_failed)
+                        return
+                    text = "已处于登录状态，可以开始拉取" if (res or {}).get("already") \
+                        else "登录成功，可以开始拉取"
+                    self._ui(lambda: finish_ok(text))
+
+                threading.Thread(target=sms_task, name="aliyun-sms-verify", daemon=True).start()
+                return
+
             username = user_var.get().strip()
             password = pwd_var.get()
             account_type = kind_var.get().strip() or "ram"
@@ -8326,9 +8435,7 @@ class CloudTab(ttk.Frame):
                 status_var.set("请输入阿里云密码。")
                 pwd_ent.focus_set()
                 return
-            state["busy"] = True
-            btn_ok.configure(state="disabled")
-            btn_cancel.configure(state="disabled")
+            set_busy(True)
             status_lbl.configure(fg=SUB)
             status_var.set("正在后台登录阿里云，请稍候…（不会打开浏览器窗口）")
             self.var_login_status.set("正在后台登录阿里云…")
@@ -8345,15 +8452,17 @@ class CloudTab(ttk.Frame):
                             return
                         try:
                             pwd_var.set("")
-                            state["busy"] = False
-                            btn_ok.configure(state="normal")
-                            btn_cancel.configure(state="normal")
+                            set_busy(False)
                             status_lbl.configure(fg="#B3261E")
                             status_var.set(f"登录失败：{err}")
                         except Exception:
                             pass
 
                     self._ui(failed)
+                    return
+
+                if (res or {}).get("sms_required"):
+                    self._ui(enter_sms_stage)
                     return
 
                 text = "已处于登录状态，可以开始拉取" if (res or {}).get("already") \
@@ -8371,9 +8480,55 @@ class CloudTab(ttk.Frame):
 
             threading.Thread(target=task, name="aliyun-login", daemon=True).start()
 
+        def send_sms() -> None:
+            if state["busy"] or state["closed"] or not state["sms"]:
+                return
+            set_busy(True)
+            status_lbl.configure(fg=SUB)
+            status_var.set("正在向手机发送验证码，请稍候…")
+            self.var_login_status.set("正在发送短信验证码…")
+
+            def sms_send_task() -> None:
+                try:
+                    res = self.aliyun.send_login_sms()
+                except Exception as exc:
+                    err = str(exc) or "发送失败"
+
+                    def failed() -> None:
+                        self.var_login_status.set(f"验证码发送未通过：{err}")
+                        if state["closed"]:
+                            return
+                        try:
+                            set_busy(False)
+                            status_lbl.configure(fg="#B3261E")
+                            status_var.set(f"发送失败：{err}")
+                        except Exception:
+                            pass
+
+                    self._ui(failed)
+                    return
+                msg = str((res or {}).get("message") or "验证码已发送到手机，请查收短信。")
+
+                def sent() -> None:
+                    if state["closed"]:
+                        return
+                    try:
+                        set_busy(False)
+                        status_lbl.configure(fg=INK)
+                        status_var.set(msg)
+                        self.var_login_status.set("验证码已发送，请查收手机短信")
+                        sms_ent.focus_set()
+                    except Exception:
+                        pass
+
+                self._ui(sent)
+
+            threading.Thread(target=sms_send_task, name="aliyun-sms-send", daemon=True).start()
+
         btn_ok.configure(command=submit)
         user_ent.bind("<Return>", submit)
         pwd_ent.bind("<Return>", submit)
+        sms_ent.bind("<Return>", submit)
         dlg.protocol("WM_DELETE_WINDOW", close_dialog)
         dlg.update_idletasks()
         w = max(560, dlg.winfo_reqwidth())

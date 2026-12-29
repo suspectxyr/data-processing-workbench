@@ -28,6 +28,7 @@ data-processing-workbench/
   - 支持筛选、分页、导出、合并、数据包导入导出；可多选采集板并「转移到其他项目」（读数、板信息、应答一并迁移，原始 .txt/.csv 文件不动，目标存在同板号时拒绝）；旧 `sample` 表打开数据库时自动迁移并保留数据。
 - **④ 阿里云采集（v1.47 新增）**：
   - 在软件内输入阿里云 RAM 用户或主账号的账号密码，通过后台无界面的专用 Chrome 完成登录（不打开浏览器窗口），**不保存密码或令牌**；
+  - 若账号登录后要求手机短信验证，弹窗内会显示「验证码」输入框与「发送验证码」按钮；输入手机收到的 6 位验证码并点「提交验证码」完成登录（v2.2）；
   - 从日志服务按「实例 ID + 产品 ProductKey + 设备名 + 时间范围」拉取 `设备到云消息`；
   - 先拉取全部设备在回溯时间窗口内的日志列表，再逐条拉取消息详情并保存完整 **原始 Hex / Base64 JSON 存档**；
   - 指定设备清单、每台设备独立拉取周期与回溯窗口、全局并发数/限速、可开关自动启动定时采集；
@@ -39,7 +40,7 @@ data-processing-workbench/
 ## 阿里云采集使用
 
 1. 先安装 Google Chrome；进入「④ 阿里云采集」，填写实例 ID、区域、产品 ProductKey、Chrome 路径、专用配置目录。
-2. 点「账号密码登录」，在弹窗中选择 RAM 用户或主账号，输入账号密码；软件在后台无界面登录，不会打开浏览器（登录态只保存在专用配置目录中，密码不落盘）。若账号要求短信/扫码/图形验证码或其他二次验证，无法在此自动完成。
+2. 点「账号密码登录」，在弹窗中选择 RAM 用户或主账号，输入账号密码；软件在后台无界面登录，不会打开浏览器（登录态只保存在专用配置目录中，密码不落盘）。若账号登录后要求手机短信验证，弹窗会进入验证码阶段：点「发送验证码」，输入手机收到的 6 位验证码后点「提交验证码」。扫码、虚拟 MFA 或图形验证码暂不支持。
 3. 登录成功后点「检测登录」，再点「保存配置」。
 4. 「添加设备」填写设备名（如 `04000000000341`）、产品 ProductKey、启用状态、拉取周期（秒）、回溯窗口（分钟）等。
 5. 点「立即拉取选中/全部」做一次测试；或点「启动定时采集」定期拉取；勾选「打开本页时自动启动定时采集」可在切到该页时自动开始。
@@ -52,7 +53,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.1.exe
+DataProcessingWorkbench_Setup_v2.2.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -110,7 +111,7 @@ python tests\smoke_v21.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app210 --workpath build_ws210 --specpath build_ws210 ^
+  --distpath dist_app220 --workpath build_ws220 --specpath build_ws220 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -118,12 +119,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app210\数据处理工作台\数据处理工作台.exe","dist_app210\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app220\数据处理工作台\数据处理工作台.exe","dist_app220\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.1" --distpath dist_setup210 ^
+  --name "数据处理工作台_安装程序_v2.2" --distpath dist_setup220 ^
   packaging\安装器.py
 ```
 
@@ -139,6 +140,7 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 ## 更新记录
 
+- **v2.2（2026-12-29）**：阿里云采集登录支持手机短信验证码——登录后如需短信验证，弹窗内提供「发送验证码」与 6 位验证码输入框，点击「提交验证码」完成登录；密码/验证码仅本次内存使用、不保存；后台无界面 Chrome 完成短信发送与验证；补充 `test_阿里云采集.py` 与 `smoke_阿里云采集.py` 回归测试。
 - **v2.1（2026-12-29）**：实时监测收到新数据时自动切换到对应设备图表；开始采集前必须选择保存项目（当前/已有/临时项目），禁止写入「阿里云采集」项目；数据库支持多选采集板跨项目转移（含读数、板信息与应答，原始文件不动）；阿里云采集改为软件内输入账号密码、后台无界面 Chrome 登录，不再打开浏览器窗口；补充 `test_跨项目转移.py` 与 `smoke_v21.py`。
 - **v2.0（2026-12-28）**：修复实时监测曲线越轴显示：固定显示窗口外的旧数据不再绘制到坐标轴外，也不再参与 Y 轴自动量程和悬停计算；应力/温度曲线与通用传感器曲线统一按时间升序和窗口边界裁剪；新增 `test_曲线窗口裁剪.py` 回归测试。
 - **v1.47（2026-12-25）**：更名为「数据处理工作台」，目录重组为 `src/`、`tests/`、`packaging/`、`docs/`，测试脚本按功能命名；新增「④ 阿里云采集」模块（专用 Chrome 登录会话、设备清单/周期/回溯、并发限速、定时拉取、原始 JSON 留档、分类型入库与去重）；安装器、自升级、快捷方式和说明文档同步改名；`test_阿里云采集.py` 与 `smoke_阿里云采集.py` 覆盖核心流程。
