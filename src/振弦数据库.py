@@ -882,6 +882,161 @@ def delete_board(conn: sqlite3.Connection, board_no: str) -> int:
     return n
 
 
+def transfer_boards(src_conn: sqlite3.Connection, dst_conn: sqlite3.Connection,
+                    board_nos: list[str]) -> dict:
+    """把选中的采集板（含样本和原始应答）从一个项目库转移到另一个项目库。
+
+    两个项目库必须都已通过 connect() 初始化。目标库中已存在相同主板号或
+    相同非空完整板号时拒绝转移，避免覆盖/混杂。转移成功后源库删除这些板。
+    """
+    names: list[str] = []
+    for raw in board_nos or []:
+        s = str(raw or "").strip()
+        if s and s not in names:
+            names.append(s)
+    if not names:
+        raise ValueError("没有选中要转移的采集板")
+    if src_conn is dst_conn:
+        raise ValueError("源项目和目标项目不能相同")
+
+    def _db_file(conn: sqlite3.Connection) -> str:
+        try:
+            for row in conn.execute("PRAGMA database_list").fetchall():
+                if isinstance(row, sqlite3.Row):
+                    if row["name"] == "main":
+                        return str(row["file"] or "")
+                elif row[1] == "main":
+                    return str(row[2] or "")
+        except sqlite3.Error:
+            return ""
+        return ""
+
+    src_file, dst_file = _db_file(src_conn), _db_file(dst_conn)
+    if src_file and dst_file:
+        try:
+            if Path(src_file).resolve() == Path(dst_file).resolve():
+                raise ValueError("源项目和目标项目不能相同")
+        except OSError:
+            pass
+
+    def _norm_full(record: sqlite3.Row) -> str:
+        full = "".join(str(record["board_full"] or "").replace("0x", "").replace("0X", "").split()).upper()
+        if not full:
+            bno = "".join(str(record["board_no"] or "").replace("0x", "").replace("0X", "").split()).upper()
+            if board_type_from_full(bno) is not None:
+                full = bno
+        return full
+
+    src_conn.execute("SAVEPOINT transfer_boards")
+    dst_conn.execute("SAVEPOINT transfer_boards")
+    try:
+        src_rows: list[tuple[str, sqlite3.Row]] = []
+        for name in names:
+            row = src_conn.execute("SELECT * FROM board WHERE board_no=?", (name,)).fetchone()
+            if row is None:
+                raise ValueError(f"源项目中找不到采集板：{name}")
+            src_rows.append((name, row))
+
+        dst_nos = {str(r["board_no"] or "").strip().upper()
+                   for r in dst_conn.execute("SELECT board_no FROM board").fetchall()}
+        dst_fulls = set()
+        for r in dst_conn.execute("SELECT board_full FROM board").fetchall():
+            full = "".join(str(r["board_full"] or "").replace("0x", "").replace("0X", "").split()).upper()
+            if full:
+                dst_fulls.add(full)
+        for name, row in src_rows:
+            full = _norm_full(row)
+            if name.strip().upper() in dst_nos:
+                raise ValueError(f"目标项目已存在相同主板号：{name}")
+            if full and full in dst_fulls:
+                raise ValueError(f"目标项目已存在相同完整板号：{full}（采集板 {name}）")
+
+        # 目标库缺失的类型表先补齐，避免老库没有对应 sample_XX 表
+        _create_type_tables(dst_conn)
+        now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        moved = 0
+        replies = 0
+        for name, row in src_rows:
+            old_id = int(row["id"])
+            full = _norm_full(row)
+            kind = board_type_from_full(full)
+            if kind is None:
+                kind = _kind_of_board(src_conn, old_id)
+            cur = dst_conn.execute(
+                "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
+                "VALUES (?,?,?,?,?)",
+                (str(row["board_no"]).strip(), kind, row["module"], full or None,
+                 row["updated_at"] or now))
+            new_id = int(cur.lastrowid)
+            target = type_schema(kind)
+            aliases = _fields_by_label(kind)
+            target_keys = {f.key for f in target.fields}
+            tcols = ["board_id", "ts", "seq"] + [f.key for f in target.fields] + ["note", "src"]
+
+            for s in _schema_tables(src_conn, include_legacy=True):
+                rows = src_conn.execute(f"SELECT * FROM {s.table} WHERE board_id=?", (old_id,)).fetchall()
+                for r in rows:
+                    rd = {k: r[k] for k in r.keys()}
+                    vals: dict[str, object] = {}
+                    for f in s.fields:
+                        v = rd.get(f.key)
+                        if v is None:
+                            continue
+                        if f.key in target_keys:
+                            vals[f.key] = v
+                        else:
+                            k2 = aliases.get(f.label) or aliases.get(f.key)
+                            if k2:
+                                vals[k2] = v
+                    clean = {f.key: _coerce_field(f, vals.get(f.key)) for f in target.fields}
+                    inserted, _identical = _insert_preserving(
+                        dst_conn, target.table, tcols,
+                        [new_id, rd["ts"], int(rd.get("seq") or 0)]
+                        + [clean[f.key] for f in target.fields]
+                        + [rd.get("note"), rd.get("src")])
+                    if inserted:
+                        moved += 1
+                src_conn.execute(f"DELETE FROM {s.table} WHERE board_id=?", (old_id,))
+
+            # 原始应答跟着板一起迁移，避免源库留下无归属记录或重开时回填复活
+            reply_src_cols = [c[1] for c in src_conn.execute("PRAGMA table_info(reply)").fetchall()]
+            reply_dst_cols = {c[1] for c in dst_conn.execute("PRAGMA table_info(reply)").fetchall()}
+            rcols = [c for c in reply_src_cols if c in reply_dst_cols and c != "id"]
+            where = "board_no=?"
+            args: list = [name]
+            if full:
+                where += (" OR (UPPER(TRIM(REPLACE(REPLACE(COALESCE(board_full,''),'0x',''),'0X','')))"
+                          " = ?)")
+                args.append(full)
+            if rcols:
+                rrows = src_conn.execute(
+                    f"SELECT {','.join(rcols)} FROM reply WHERE {where} ORDER BY id", args).fetchall()
+                for rep in rrows:
+                    dst_conn.execute(
+                        f"INSERT INTO reply({','.join(rcols)}) VALUES ({','.join('?' * len(rcols))})",
+                        [rep[c] for c in rcols])
+                    replies += 1
+                if rrows:
+                    src_conn.execute(f"DELETE FROM reply WHERE {where}", args)
+            src_conn.execute("DELETE FROM board WHERE id=?", (old_id,))
+
+        normalize_board_types(src_conn, commit=False)
+        normalize_board_types(dst_conn, commit=False)
+        _recompute_board_stats(src_conn)
+        _recompute_board_stats(dst_conn)
+        dst_conn.commit()
+        src_conn.commit()
+        return {"boards": len(src_rows), "names": [n for n, _ in src_rows],
+                "moved": moved, "replies": replies}
+    except Exception:
+        for conn in (src_conn, dst_conn):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+
+
 def import_monitor_csv(conn: sqlite3.Connection, path: Path | str) -> dict:
     import csv as _csv
     path = Path(path)

@@ -18,16 +18,16 @@ data-processing-workbench/
 
 ## 主要功能
 
-- **① 实时监测**：串口采集、自动识别设备类型/完整板号、双轴/温度曲线、CSV 与 SQLite 入库；操作按钮位于曲线图右侧可滚动「操作面板」，底部收发栏可拖动调整高度。
+- **① 实时监测**：串口采集、自动识别设备类型/完整板号、双轴/温度曲线、CSV 与 SQLite 入库；收到新数据时自动切换到刚收到数据的设备图表；开始采集前必须明确选择保存项目（当前项目、已有项目或「临时项目」），且不能写入「阿里云采集」项目；操作按钮位于曲线图右侧可滚动「操作面板」，底部收发栏可拖动调整高度。
 - **② 分析**：统一收拢「文件解析 / 文件对比 / AI 分析」三个子页；文件解析支持 155 字节块与 64 字节包，导出 Excel / 交互 HTML / 分析图。
 - **③ 数据库**：
   - 按完整主板号首字节解析板类型，不依赖旧 `board_type`；
   - 01~0C 每类传感器独立样本表（`sample_01` ~ `sample_0C`），04/09 保留 CH1~4 频率与温度，06 仅激光距离，0C 为滚转/俯仰/航向三轴角度；
   - 同一时间戳多组读数按 `seq` 全量保留；
   - 项目左侧树使用 `+`/`-` 展开/收起，展开后按板类型分组，点击板类型查看该项目下对应主板与样本；项目支持新建、重命名、切换；
-  - 支持筛选、分页、导出、合并、数据包导入导出；旧 `sample` 表打开数据库时自动迁移并保留数据。
+  - 支持筛选、分页、导出、合并、数据包导入导出；可多选采集板并「转移到其他项目」（读数、板信息、应答一并迁移，原始 .txt/.csv 文件不动，目标存在同板号时拒绝）；旧 `sample` 表打开数据库时自动迁移并保留数据。
 - **④ 阿里云采集（v1.47 新增）**：
-  - 通过专用 Chrome 登录会话复用阿里云物联网平台登录态，**不保存账号、密码或令牌**；
+  - 在软件内输入阿里云 RAM 用户或主账号的账号密码，通过后台无界面的专用 Chrome 完成登录（不打开浏览器窗口），**不保存密码或令牌**；
   - 从日志服务按「实例 ID + 产品 ProductKey + 设备名 + 时间范围」拉取 `设备到云消息`；
   - 先拉取全部设备在回溯时间窗口内的日志列表，再逐条拉取消息详情并保存完整 **原始 Hex / Base64 JSON 存档**；
   - 指定设备清单、每台设备独立拉取周期与回溯窗口、全局并发数/限速、可开关自动启动定时采集；
@@ -39,7 +39,7 @@ data-processing-workbench/
 ## 阿里云采集使用
 
 1. 先安装 Google Chrome；进入「④ 阿里云采集」，填写实例 ID、区域、产品 ProductKey、Chrome 路径、专用配置目录。
-2. 点「登录阿里云」，在打开的专用 Chrome 窗口中登录阿里云主账号或 RAM 用户（登录态只保存在该专用配置目录中，可在软件外清除）。
+2. 点「账号密码登录」，在弹窗中选择 RAM 用户或主账号，输入账号密码；软件在后台无界面登录，不会打开浏览器（登录态只保存在专用配置目录中，密码不落盘）。若账号要求短信/扫码/图形验证码或其他二次验证，无法在此自动完成。
 3. 登录成功后点「检测登录」，再点「保存配置」。
 4. 「添加设备」填写设备名（如 `04000000000341`）、产品 ProductKey、启用状态、拉取周期（秒）、回溯窗口（分钟）等。
 5. 点「立即拉取选中/全部」做一次测试；或点「启动定时采集」定期拉取；勾选「打开本页时自动启动定时采集」可在切到该页时自动开始。
@@ -52,7 +52,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.0.exe
+DataProcessingWorkbench_Setup_v2.1.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -95,11 +95,13 @@ python tests\test_分类型数据库.py
 python tests\test_历史应答回填.py
 python tests\test_阿里云采集.py
 python tests\test_曲线窗口裁剪.py
+python tests\test_跨项目转移.py
 python tests\smoke_主界面.py
 python tests\smoke_项目树.py
 python tests\smoke_导出对话框.py
 python tests\smoke_日志导入.py
 python tests\smoke_阿里云采集.py
+python tests\smoke_v21.py
 ```
 
 ## 打包发行
@@ -108,7 +110,7 @@ python tests\smoke_阿里云采集.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app200 --workpath build_ws200 --specpath build_ws200 ^
+  --distpath dist_app210 --workpath build_ws210 --specpath build_ws210 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -116,12 +118,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app200\数据处理工作台\数据处理工作台.exe","dist_app200\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app210\数据处理工作台\数据处理工作台.exe","dist_app210\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.0" --distpath dist_setup200 ^
+  --name "数据处理工作台_安装程序_v2.1" --distpath dist_setup210 ^
   packaging\安装器.py
 ```
 
@@ -133,10 +135,11 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 - 仓库不包含真实采集数据、数据库、API Key、Cookie 或设备配置。
 - 运行时数据默认在程序/仓库根目录的 `数据/`、`数据库/`、`项目/`、`配置/`、`事件日志/`、`输出/`，均已加入 `.gitignore`。
-- 阿里云登录态只保存在专用 Chrome 用户目录；软件不保存密码或令牌。
+- 阿里云登录态只保存在专用 Chrome 用户目录；软件不保存密码或令牌，登录密码只用于当次后台登录。
 
 ## 更新记录
 
+- **v2.1（2026-12-29）**：实时监测收到新数据时自动切换到对应设备图表；开始采集前必须选择保存项目（当前/已有/临时项目），禁止写入「阿里云采集」项目；数据库支持多选采集板跨项目转移（含读数、板信息与应答，原始文件不动）；阿里云采集改为软件内输入账号密码、后台无界面 Chrome 登录，不再打开浏览器窗口；补充 `test_跨项目转移.py` 与 `smoke_v21.py`。
 - **v2.0（2026-12-28）**：修复实时监测曲线越轴显示：固定显示窗口外的旧数据不再绘制到坐标轴外，也不再参与 Y 轴自动量程和悬停计算；应力/温度曲线与通用传感器曲线统一按时间升序和窗口边界裁剪；新增 `test_曲线窗口裁剪.py` 回归测试。
 - **v1.47（2026-12-25）**：更名为「数据处理工作台」，目录重组为 `src/`、`tests/`、`packaging/`、`docs/`，测试脚本按功能命名；新增「④ 阿里云采集」模块（专用 Chrome 登录会话、设备清单/周期/回溯、并发限速、定时拉取、原始 JSON 留档、分类型入库与去重）；安装器、自升级、快捷方式和说明文档同步改名；`test_阿里云采集.py` 与 `smoke_阿里云采集.py` 覆盖核心流程。
 - **v1.46（2026-12-25）**：历史应答自动回填——修复旧版本因同一时间戳去重导致数据库缺失记录的问题；`connect()` 在迁移后从 `reply` 中补齐缺失样本，`meta.reply_backfill_v1` 保证只回填一次；对应 `test_历史应答回填.py`。

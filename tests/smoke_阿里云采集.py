@@ -4,6 +4,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import tkinter as tk
+from tkinter import ttk
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -27,6 +29,11 @@ shown = []
 work.messagebox.showinfo = lambda *a, **k: shown.append(("info", a))
 work.messagebox.showwarning = lambda *a, **k: shown.append(("warn", a))
 work.messagebox.showerror = lambda *a, **k: shown.append(("error", a))
+
+def _walk_all(w):
+    for ch in w.winfo_children():
+        yield ch
+        yield from _walk_all(ch)
 
 app = work.App()
 app.update()
@@ -65,10 +72,76 @@ try:
     assert any(kind == "info" for kind, _ in shown), shown
     assert tab.var_login_status.get() == "配置已保存"
     assert tab.log_text.get("1.0", "end").strip()
+    # v2.1：登录改为软件内账号密码对话框，不启动可见浏览器
+    tab._on_open_login()
+    app.update()
+    dlg = getattr(tab, "_login_dialog", None)
+    assert dlg is not None and dlg.winfo_exists(), "应打开软件内登录对话框"
+    labels = []
+    def _walk(w):
+        for ch in w.winfo_children():
+            try:
+                if ch.winfo_class() in ("Label", "TLabel") and getattr(ch, "cget", None):
+                    labels.append(str(ch.cget("text")))
+            except Exception:
+                pass
+            _walk(ch)
+    _walk(dlg)
+    assert any("不保存到配置或日志" in t for t in labels), labels
+    def _find_cancel(w):
+        for ch in w.winfo_children():
+            try:
+                if str(ch.cget("text")) == "取消":
+                    return ch
+            except Exception:
+                pass
+            r = _find_cancel(ch)
+            if r is not None:
+                return r
+        return None
+    cancel = _find_cancel(dlg)
+    assert cancel is not None, "登录对话框应有取消按钮"
+    cancel.invoke()
+    app.update()
+    assert getattr(tab, "_login_dialog", None) is None, "取消后应关闭并清理对话框引用"
+
+    # v2.1：后台登录成功回调（假 gateway，不访问网络）
+    import time
+    orig_login = tab.aliyun.login
+    seen_login = []
+    def _fake_login(username, password, account_type="ram"):
+        seen_login.append((username, password, account_type))
+        return {"ok": True, "already": False, "href": "https://iot.console.aliyun.com/"}
+    tab.aliyun.login = _fake_login
+    try:
+        tab._on_open_login()
+        app.update()
+        dlg2 = tab._login_dialog
+        assert dlg2 is not None and dlg2.winfo_exists()
+        entries = [w for w in _walk_all(dlg2) if w.winfo_class() == "Entry"]
+        assert len(entries) >= 2, len(entries)
+        entries[0].insert(0, "user@example.onaliyun.com")
+        entries[1].insert(0, "temporary-secret")
+        login_btn = next(w for w in _walk_all(dlg2)
+                         if isinstance(w, (tk.Button, ttk.Button))
+                         and str(w.cget("text")) == "登录")
+        login_btn.invoke()
+        deadline = time.time() + 3.0
+        while (time.time() < deadline
+               and (tab.var_login_status.get() == "正在后台登录阿里云…"
+                    or getattr(tab, "_login_dialog", None) is not None)):
+            app.update()
+            time.sleep(0.02)
+        app.update()
+        assert seen_login == [("user@example.onaliyun.com", "temporary-secret", "ram")], seen_login
+        assert tab.var_login_status.get() == "登录成功，可以开始拉取", tab.var_login_status.get()
+        assert getattr(tab, "_login_dialog", None) is None
+    finally:
+        tab.aliyun.login = orig_login
     print("tab:", tabs)
     print("tree:", tab.tree.item(kids[0], "values"))
     print("projects:", [p.get("name") for p in app.project_store.projects])
-    print("SMOKE v147 OK")
+    print("SMOKE v21 login dialog OK")
 finally:
     try:
         app._on_close()

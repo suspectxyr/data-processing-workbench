@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v1.47）。
+"""阿里云物联网平台日志拉取（v2.1）。
 
-通过本机 Chrome 的 CDP 调试端口复用控制台登录会话，**不保存**账号密码/令牌到配置；
+通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态，**不保存**账号密码/令牌到配置；
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 解析后写入独立项目「阿里云采集」的分类型样本表。
 """
@@ -36,6 +36,8 @@ RAW_DIR_NAME = "阿里云原始"
 RAW_SOURCE = "阿里云"
 LOG_URL = "https://iot.console.aliyun.com/lk/monitor/log"
 API_URL = "https://iot.console.aliyun.com/data/api.json"
+RAM_LOGIN_URL = "https://signin.aliyun.com/login.htm"
+MAIN_LOGIN_URL = "https://signin.aliyun.com/changeSite.htm"
 
 _CONNECTION_KEYS = ("instance_id", "region_id", "port", "profile_dir", "chrome_path", "max_rps")
 
@@ -45,7 +47,7 @@ class CloudError(RuntimeError):
 
 
 class LoginRequired(CloudError):
-    """需要用户在专用 Chrome 窗口重新登录阿里云。"""
+    """需要用户在软件内重新登录阿里云。"""
 
 
 class CloudParseError(ValueError):
@@ -418,11 +420,51 @@ class AliyunGateway:
             url += "?iotInstanceId=" + urllib.parse.quote(self.instance_id)
         return url
 
+    def _browser_is_headless(self) -> bool:
+        try:
+            ver = _json_get(self._base() + "/json/version", timeout=2)
+        except Exception:
+            return False
+        ua = str(ver.get("User-Agent") or ver.get("userAgent") or "")
+        return "headlesschrome" in ua.lower() or "headless" in ua.lower()
+
+    def _close_browser(self) -> None:
+        """关闭专用配置目录的 Chrome（包括旧版可见窗口），为后台登录腾出 profile。"""
+        self._close_cdp()
+        if not self._chrome_up():
+            return
+        try:
+            ver = _json_get(self._base() + "/json/version", timeout=3)
+            ws = str(ver.get("webSocketDebuggerUrl") or "")
+            if ws:
+                browser = _Cdp(ws)
+                try:
+                    try:
+                        browser.call("Browser.close", timeout=5)
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and self._chrome_up():
+            time.sleep(0.2)
+        time.sleep(0.5)
+
     def _launch_chrome(self) -> None:
         exe = _find_chrome_exe(self.config)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         args = [
             exe,
+            "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--mute-audio",
+            "--window-size=1280,900",
             f"--remote-debugging-port={self.port}",
             f"--user-data-dir={self.profile_dir}",
             "--no-first-run",
@@ -454,6 +496,12 @@ class AliyunGateway:
         )
 
     def _ensure_chrome(self) -> None:
+        if self._chrome_up():
+            if not self._browser_is_headless():
+                # v1.47 由可见 Chrome 登录；升级后统一切换为后台无界面会话。
+                self._close_browser()
+                self._launch_chrome()
+            return
         if not self._chrome_up():
             self._launch_chrome()
 
@@ -467,7 +515,8 @@ class AliyunGateway:
     @staticmethod
     def _is_login_url(url: str) -> bool:
         u = str(url or "").lower()
-        return "signin.aliyun.com" in u or "passport.aliyun.com" in u or "login.aliyun.com" in u
+        return ("signin.aliyun.com" in u or "passport.aliyun.com" in u
+                or "login.aliyun.com" in u or "account.aliyun.com/login" in u)
 
     def _attach(self) -> None:
         self._ensure_chrome()
@@ -542,6 +591,166 @@ class AliyunGateway:
         except Exception:
             return {}
 
+    def _frame_tree(self) -> list[dict]:
+        if self._cdp is None:
+            raise CloudError("阿里云控制台会话未连接")
+        res = self._cdp.call("Page.getFrameTree", timeout=10.0)
+        frames: list[dict] = []
+
+        def walk(node: dict) -> None:
+            fr = node.get("frame") or {}
+            if fr.get("id"):
+                frames.append(fr)
+            for child in node.get("childFrames") or []:
+                if isinstance(child, dict):
+                    walk(child)
+
+        walk(res.get("frameTree") or {})
+        return frames
+
+    def _eval_frame(self, frame_id: str, expr: str, timeout: float = 20.0) -> Any:
+        """在指定 iframe（含跨域 iframe）内执行 JS。"""
+        if self._cdp is None:
+            raise CloudError("阿里云控制台会话未连接")
+        world = self._cdp.call("Page.createIsolatedWorld", {
+            "frameId": frame_id, "worldName": "dsw-login", "grantUniveralAccess": True,
+        }, timeout=10.0)
+        context_id = int(world.get("executionContextId") or 0)
+        if not context_id:
+            raise CloudError("无法访问阿里云登录页面框架")
+        res = self._cdp.call("Runtime.evaluate", {
+            "expression": expr, "contextId": context_id,
+            "awaitPromise": True, "returnByValue": True,
+        }, timeout=timeout)
+        if res.get("exceptionDetails"):
+            desc = (res["exceptionDetails"].get("exception") or {}).get("description") \
+                or res["exceptionDetails"].get("text") or "JS 执行失败"
+            raise CloudError(f"阿里云页面脚本错误: {desc}")
+        return (res.get("result") or {}).get("value")
+
+    def _find_frame(self, js: str, url_terms: tuple[str, ...] = (),
+                    timeout: float = 20.0) -> str | None:
+        """在页面及其所有 iframe 中寻找满足 JS 条件的 frameId。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                for fr in self._frame_tree():
+                    url = str(fr.get("url") or "")
+                    if url_terms and not any(term in url for term in url_terms):
+                        continue
+                    try:
+                        if self._eval_frame(str(fr["id"]), js, timeout=6.0):
+                            return str(fr["id"])
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            time.sleep(0.35)
+        return None
+
+    @staticmethod
+    def _js_fill(selector: str, value: str) -> str:
+        return (
+            "(() => {"
+            f"const el=document.querySelector({json.dumps(selector)});"
+            "if(!el) return false;"
+            "const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+            "const setter=Object.getOwnPropertyDescriptor(proto,'value').set;"
+            f"setter.call(el,{json.dumps(value)});"
+            "el.dispatchEvent(new Event('input',{bubbles:true}));"
+            "el.dispatchEvent(new Event('change',{bubbles:true}));"
+            "el.focus();"
+            "return true;"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_click(selector: str) -> str:
+        return (
+            "(() => {"
+            f"const el=document.querySelector({json.dumps(selector)});"
+            "if(!el) return false; if(el.disabled) return false; el.click(); return true;"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_error_text() -> str:
+        return (
+            "(() => {"
+            "const out=[];"
+            "const sels='[role=\"alert\"],.next-message,.next-message-content,.next-form-item-help,"
+            ".fm-error,.error,[class*=\"error\"],[class*=\"Error\"]';"
+            "const words=new RegExp('错误|失败|无效|不匹配|不正确|不存在|过期|锁定|格式|不能为空|请输入|请检查|验证码|安全验证|异常|已禁用|被禁用');"
+            "const infoCls=new RegExp('next-message-(notice|success|info)');"
+            "for(const el of document.querySelectorAll(sels)){"
+            "const r=el.getBoundingClientRect();"
+            "if(!r.width||!r.height) continue;"
+            "const cs=getComputedStyle(el);"
+            "if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity||'1')===0) continue;"
+            "const cls=String(el.className||'');"
+            "if(infoCls.test(cls)) continue;"
+            "const t=(el.innerText||'').trim().replace(/\\s+/g,' ');"
+            "if(!t||t.length>260) continue;"
+            "if(!words.test(t)) continue;"
+            "if(!out.includes(t)) out.push(t);"
+            "}"
+            "return out.join('；').slice(0,300);"
+            "})()"
+        )
+
+    @staticmethod
+    def _js_captcha_visible() -> str:
+        return (
+            "(() => {"
+            "const sels='#fm-login-checkcode,#nc_1_wrapper,.nc_wrapper,"
+            "[id*=\"captcha\"],[class*=\"captcha\"],iframe[src*=\"captcha\"]';"
+            "for(const el of document.querySelectorAll(sels)){"
+            "const r=el.getBoundingClientRect();"
+            "if(r.width<=0||r.height<=0) continue;"
+            "const cs=getComputedStyle(el);"
+            "if(cs.display==='none'||cs.visibility==='hidden') continue;"
+            "return true;"
+            "}"
+            "return false;"
+            "})()"
+        )
+
+    def _login_error_text(self, frame_ids: tuple[str, ...] = ()) -> str:
+        texts: list[str] = []
+        try:
+            val = self._eval(self._js_error_text(), timeout=5.0)
+            if val:
+                texts.append(str(val))
+        except Exception:
+            pass
+        for fid in frame_ids:
+            try:
+                val = self._eval_frame(fid, self._js_error_text(), timeout=5.0)
+                if val:
+                    texts.append(str(val))
+            except Exception:
+                pass
+        uniq: list[str] = []
+        for text in texts:
+            text = re.sub(r"\s*复制\s*$", "", text.strip()).strip()
+            if text and text not in uniq:
+                uniq.append(text)
+        return "；".join(uniq)[:300]
+
+    def _login_captcha_visible(self, frame_ids: tuple[str, ...] = ()) -> bool:
+        try:
+            if self._eval(self._js_captcha_visible(), timeout=5.0):
+                return True
+        except Exception:
+            pass
+        for fid in frame_ids:
+            try:
+                if self._eval_frame(fid, self._js_captcha_visible(), timeout=5.0):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _navigate(self, url: str, timeout: float = 25.0) -> dict:
         if self._cdp is None:
             raise CloudError("阿里云控制台会话未连接")
@@ -570,7 +779,7 @@ class AliyunGateway:
             info = self._navigate(self._target_url())
             href = str(info.get("href") or "")
         if self._is_login_url(href):
-            raise LoginRequired("阿里云未登录或登录已失效；请点击「登录阿里云」完成登录")
+            raise LoginRequired("阿里云未登录或登录已失效；请点击「账号密码登录」完成登录")
         if self._cdp is None:
             raise CloudError("阿里云控制台会话已断开")
         self._cdp.send("Page.reload", {"ignoreCache": False})
@@ -589,12 +798,12 @@ class AliyunGateway:
             if method == "Page.frameNavigated":
                 url = str((params.get("frame") or {}).get("url") or "")
                 if self._is_login_url(url):
-                    raise LoginRequired("阿里云未登录或登录已失效；请点击「登录阿里云」完成登录")
+                    raise LoginRequired("阿里云未登录或登录已失效；请点击「账号密码登录」完成登录")
             elif method == "Network.requestWillBeSent":
                 req = params.get("request") or {}
                 url = str(req.get("url") or "")
                 if self._is_login_url(url):
-                    raise LoginRequired("阿里云未登录或登录已失效；请点击「登录阿里云」完成登录")
+                    raise LoginRequired("阿里云未登录或登录已失效；请点击「账号密码登录」完成登录")
                 post = req.get("postData") or ""
                 if "/data/api.json" in url and post:
                     try:
@@ -608,8 +817,8 @@ class AliyunGateway:
         if captured is None:
             info = self._location()
             if self._is_login_url(str(info.get("href") or "")):
-                raise LoginRequired("阿里云未登录或登录已失效；请点击「登录阿里云」完成登录")
-            raise CloudError("未能从阿里云控制台获取会话令牌；请点击「登录阿里云」确认已登录")
+                raise LoginRequired("阿里云未登录或登录已失效；请点击「账号密码登录」完成登录")
+            raise CloudError("未能从阿里云控制台获取会话令牌；请点击「账号密码登录」确认已登录")
         self._template = captured
 
     def _ensure_template(self) -> None:
@@ -676,8 +885,8 @@ class AliyunGateway:
                     return self._api_post(action, product, params, allow_refresh=False)
                 info = self._location()
                 if self._is_login_url(str(info.get("href") or "")):
-                    raise LoginRequired("阿里云登录已失效；请点击「登录阿里云」重新登录")
-                raise CloudError(f"阿里云登录状态已失效，请点击「登录阿里云」重新登录（{code or message}）")
+                    raise LoginRequired("阿里云登录已失效；请点击「账号密码登录」重新登录")
+                raise CloudError(f"阿里云登录状态已失效，请点击「账号密码登录」重新登录（{code or message}）")
             if status >= 400:
                 raise CloudError(f"阿里云接口 HTTP {status}：{code} {message}".strip())
             if body.get("successResponse") is False:
@@ -687,6 +896,151 @@ class AliyunGateway:
             return body.get("data") or {}
 
     # ---- public operations ----
+    @staticmethod
+    def _is_console_url(url: str) -> bool:
+        return str(url or "").startswith("https://iot.console.aliyun.com")
+
+    def _wait_ram_password(self, frame_id: str, timeout: float = 20.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                ready = self._eval_frame(
+                    frame_id,
+                    "(() => {const e=document.querySelector('#loginPassword');"
+                    "if(!e) return false;const r=e.getBoundingClientRect();"
+                    "return r.width>0 && r.height>0;})()",
+                    timeout=5.0,
+                )
+                if ready:
+                    return True
+            except Exception:
+                pass
+            err = self._login_error_text((frame_id,))
+            if err:
+                raise CloudError(f"阿里云登录失败：{err}")
+            if self._login_captcha_visible((frame_id,)):
+                raise CloudError("阿里云登录需要图形验证码或其他安全验证，请稍后重试")
+            time.sleep(0.35)
+        return False
+
+    def _await_login_result(self, frame_ids: tuple[str, ...] = (),
+                            timeout: float = 30.0) -> dict:
+        deadline = time.monotonic() + timeout
+        probe_after = time.monotonic() + 5.0
+        probed = False
+        while time.monotonic() < deadline:
+            info = self._location()
+            href = str(info.get("href") or "")
+            if self._is_console_url(href):
+                return info
+            err = self._login_error_text(frame_ids)
+            if err:
+                raise CloudError(f"阿里云登录失败：{err}")
+            if self._login_captcha_visible(frame_ids):
+                raise CloudError("阿里云登录需要图形验证码或其他安全验证，请稍后重试")
+            if not self._is_login_url(href) and "iot.console" in href:
+                return info
+            if not probed and time.monotonic() >= probe_after and self._is_login_url(href):
+                # 登录成功但页面停留在中间页时，用目标页验证 Cookie 是否已生效。
+                probed = True
+                try:
+                    info2 = self._navigate(self._target_url(), timeout=20.0)
+                    if self._is_console_url(str(info2.get("href") or "")):
+                        return info2
+                except Exception:
+                    pass
+            time.sleep(0.4)
+        raise CloudError("阿里云登录超时，请检查账号密码或网络（若需要短信/扫码/验证码，请稍后重试）")
+
+    def login(self, username: str, password: str, account_type: str = "ram") -> dict:
+        """在后台无界面 Chrome 中填写账号密码登录阿里云。
+
+        account_type: 'ram'（RAM 用户，用户名@域名/企业别名）或 'main'（主账号）。
+        密码只用于本次填写表单，不写入配置、日志或异常。
+        """
+        username = str(username or "").strip()
+        password = str(password or "")
+        kind = str(account_type or "ram").strip().lower()
+        if kind not in ("ram", "main"):
+            raise CloudError("不支持的阿里云账号类型")
+        if not username:
+            raise CloudError("请输入阿里云账号")
+        if not password:
+            raise CloudError("请输入阿里云密码")
+        with self._lock:
+            self._attach()
+            info = self._navigate(self._target_url())
+            if self._is_console_url(str(info.get("href") or "")):
+                self._template = None
+                self._refresh_template()
+                return {"ok": True, "already": True, "href": str(info.get("href") or "")}
+            if kind == "main":
+                # 直接访问 account.aliyun.com/login 会被站点偏好重定向到 RAM 域登录页；
+                # changeSite.htm 会切到主账号登录页（账密登录 form 在 passport iframe 中）。
+                info = self._navigate(MAIN_LOGIN_URL, timeout=30.0)
+                if self._is_console_url(str(info.get("href") or "")):
+                    self._template = None
+                    self._refresh_template()
+                    return {"ok": True, "already": True, "href": str(info.get("href") or "")}
+                frame_id = self._find_frame(
+                    "!!document.querySelector('#fm-login-id')",
+                    ("aliyun_pc_pwd", "passport.aliyun.com"), timeout=25.0,
+                )
+                if frame_id is None:
+                    raise CloudError("未找到阿里云主账号登录表单，请稍后重试")
+                if not self._eval_frame(frame_id, self._js_fill("#fm-login-id", username), timeout=8.0):
+                    raise CloudError("未能填写阿里云主账号用户名")
+                if not self._eval_frame(frame_id, self._js_fill("#fm-login-password", password), timeout=8.0):
+                    raise CloudError("未能填写阿里云主账号密码")
+                clicked = self._eval_frame(
+                    frame_id, self._js_click(".fm-submit.password-login"), timeout=8.0,
+                )
+                if not clicked:
+                    raise CloudError("未能点击阿里云主账号登录按钮，请稍后重试")
+                self._await_login_result((frame_id,), timeout=30.0)
+            else:
+                url = RAM_LOGIN_URL + "?callback=" + urllib.parse.quote(self._target_url(), safe="")
+                info = self._navigate(url, timeout=30.0)
+                if self._is_console_url(str(info.get("href") or "")):
+                    self._template = None
+                    self._refresh_template()
+                    return {"ok": True, "already": True, "href": str(info.get("href") or "")}
+                frame_id = self._find_frame(
+                    "!!document.querySelector('#loginName')",
+                    ("signin.aliyun.com",), timeout=20.0,
+                )
+                if frame_id is None:
+                    raise CloudError("未找到阿里云 RAM 用户登录表单；主账号请选择「主账号登录」")
+                if not self._eval_frame(frame_id, self._js_fill("#loginName", username), timeout=8.0):
+                    raise CloudError("未能填写阿里云 RAM 用户名")
+                if not self._eval_frame(
+                    frame_id, self._js_click('button[data-testid="login-submit"]'), timeout=8.0,
+                ):
+                    raise CloudError("未能点击阿里云 RAM 用户名下一步按钮")
+                if not self._wait_ram_password(frame_id, timeout=20.0):
+                    info2 = self._location()
+                    if not self._is_console_url(str(info2.get("href") or "")):
+                        raise CloudError("阿里云 RAM 登录未进入密码步骤，请检查用户名格式（如 用户名@公司别名）")
+                if not self._eval_frame(frame_id, self._js_fill("#loginPassword", password), timeout=8.0):
+                    raise CloudError("未能填写阿里云 RAM 密码")
+                if not self._eval_frame(
+                    frame_id, self._js_click('button[data-testid="login-submit"]'), timeout=8.0,
+                ):
+                    raise CloudError("未能点击阿里云 RAM 登录按钮")
+                self._await_login_result((frame_id,), timeout=30.0)
+            info = self._navigate(self._target_url(), timeout=35.0)
+            href = str(info.get("href") or "")
+            if not self._is_console_url(href):
+                if self._is_login_url(href):
+                    err = self._login_error_text()
+                    if err:
+                        raise CloudError(f"阿里云登录失败：{err}")
+                    raise CloudError("阿里云登录未完成，请检查账号、密码或是否需要短信/扫码/验证码等安全验证")
+                raise CloudError(f"阿里云登录后未进入控制台：{href[:120]}")
+            self._template = None
+            self._refresh_template()
+            return {"ok": True, "already": False, "href": href}
+
     def open_login(self) -> dict:
         with self._lock:
             self._attach()
@@ -756,6 +1110,11 @@ class AliyunGateway:
     def close(self) -> None:
         with self._lock:
             self._close_cdp()
+
+    def shutdown_browser(self) -> None:
+        """退出软件时关闭后台无界面 Chrome，登录 Cookie 保留在专用 profile。"""
+        with self._lock:
+            self._close_browser()
 
 # ---------------------------------------------------------------------------
 # 原始报文解析
@@ -1341,11 +1700,24 @@ class AliyunCollector:
         gw = self._get_gateway()
         return gw.check_login()
 
+    def login(self, username: str, password: str, account_type: str = "ram") -> dict:
+        gw = self._get_gateway()
+        res = gw.login(username, password, account_type=account_type)
+        if res.get("ok"):
+            self.add_event("阿里云后台登录成功" if not res.get("already") else "阿里云已处于登录状态")
+        return res
+
     def open_login(self) -> dict:
         gw = self._get_gateway()
         return gw.open_login()
 
     def shutdown(self) -> None:
         self.stop()
+        gw = self._gateway
         with self._lock:
             self._reset_gateway_locked()
+        if gw is not None:
+            try:
+                gw.shutdown_browser()
+            except Exception:
+                pass

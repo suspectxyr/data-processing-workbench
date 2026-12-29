@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.0 · 2026-12-28"
+APP_VERSION = "v2.1 · 2026-12-29"
 
 import pandas as pd  # noqa: E402
 
@@ -58,6 +58,7 @@ EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=A
 # 新建项目=APP_DIR/项目/<项目名>/；由 App 切换时更新。
 PROJECT_DIR = APP_DIR
 PROJECT_NAME = pm.DEFAULT_NAME
+TEMP_PROJECT_NAME = "临时项目"
 
 
 def _project_db() -> Path:
@@ -484,6 +485,22 @@ class App(tk.Tk):
                        f"新建项目：{rec['name']}",
                        {"project": rec["name"], "dir": str(self.project_store.path_of(rec))})
 
+    def ensure_temp_project(self) -> dict:
+        """取得或创建「临时项目」：实时采集的暂存目标，之后可在数据库页归类。"""
+        rec = next((p for p in self.project_store.projects
+                    if str(p.get("name") or "").strip().lower() == TEMP_PROJECT_NAME.lower()), None)
+        if rec is not None:
+            return rec
+        rec = self.project_store.create(TEMP_PROJECT_NAME)
+        self.projects = self.project_store.projects
+        self._expanded_projects.add(rec["id"])
+        self._reload_projects()
+        self.log_event("INFO", "project", "project.create",
+                       f"新建临时项目：{rec['name']}",
+                       {"project": rec["name"], "dir": str(self.project_store.path_of(rec)),
+                        "purpose": "temporary"})
+        return rec
+
     def rename_project(self, pid: str | None = None) -> None:
         rec = self.project_store.get(pid or self.current_project["id"])
         if rec is None:
@@ -694,6 +711,7 @@ class MonitorTab(ttk.Frame):
         self._series_sig = None
         self.var_state = tk.StringVar(value="未开始")
         self.var_meta = tk.StringVar(value="")
+        self._follow_sig = None
 
         bar = tk.Frame(self, bg=CARD, height=52)
         bar.pack(fill="x", pady=(0, 8))
@@ -772,6 +790,7 @@ class MonitorTab(ttk.Frame):
 
         self.list_ports()
         self.after(600, self.refresh)
+        self.after(500, self._auto_follow_tick)
 
     # ---------- 顶部信息卡（v1.22）：把「当前在看的这台设备」讲清楚
     def _build_kpi(self) -> None:
@@ -1774,6 +1793,151 @@ class MonitorTab(ttk.Frame):
         self.send_now(frame)
 
     # ---------- 串口
+    def _choose_realtime_target(self) -> bool:
+        """实时采集前明确目标项目；禁止写入阿里云采集项目，支持暂存到临时项目。"""
+        app = self.app
+        current = app.current_project
+        current_allowed = (str(current.get("name") or "").strip() != cloud.CLOUD_PROJECT_NAME)
+        others = [p for p in app.project_store.projects
+                  if p.get("id") != current.get("id")
+                  and str(p.get("name") or "").strip() != cloud.CLOUD_PROJECT_NAME]
+
+        dlg = tk.Toplevel(self)
+        dlg.title("选择实时采集数据存放项目")
+        dlg.transient(app)
+        dlg.resizable(False, False)
+        frame = tk.Frame(dlg, bg=CARD, padx=20, pady=16)
+        frame.pack(fill="both", expand=True)
+        tk.Label(frame, text="请选择本次实时采集数据的存放项目：", bg=CARD,
+                 fg=INK, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 10))
+        if not current_allowed:
+            tk.Label(frame, text="「阿里云采集」项目只用于云端拉取，不能写入实时采集数据；\n"
+                                 "请选择其他已有项目，或先暂存到临时项目。",
+                     bg=CARD, fg="#B45309", justify="left",
+                     font=UI).pack(anchor="w", pady=(0, 8))
+        choice = tk.StringVar(
+            value="current" if current_allowed else ("other" if others else "temp"))
+        other_var = tk.StringVar(value=others[0]["name"] if others else "")
+
+        if current_allowed:
+            tk.Radiobutton(frame, text=f"当前项目：{current.get('name', '')}",
+                           variable=choice, value="current", bg=CARD,
+                           activebackground=CARD, selectcolor=CARD,
+                           font=UI).pack(anchor="w", pady=4)
+        row_other = tk.Frame(frame, bg=CARD)
+        row_other.pack(fill="x", pady=4)
+        rb_other = tk.Radiobutton(row_other, text="其他已有项目：", variable=choice,
+                                  value="other", bg=CARD, activebackground=CARD,
+                                  selectcolor=CARD, font=UI,
+                                  state="normal" if others else "disabled")
+        rb_other.pack(side="left")
+        cb_other = ttk.Combobox(row_other, textvariable=other_var, width=24,
+                                values=[p.get("name", "") for p in others],
+                                state="readonly" if others else "disabled")
+        cb_other.pack(side="left", padx=(4, 0))
+        if others:
+            cb_other.bind("<<ComboboxSelected>>", lambda _e: choice.set("other"))
+        if not others:
+            tk.Label(row_other, text="（暂无其他项目）", bg=CARD, fg=SUB,
+                     font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
+
+        tk.Radiobutton(frame, text="临时项目（暂存；稍后可在「数据库」页归类到已有项目）",
+                       variable=choice, value="temp", bg=CARD,
+                       activebackground=CARD, selectcolor=CARD,
+                       font=UI).pack(anchor="w", pady=4)
+        tk.Label(frame, text="实时数据只写入所选项目的数据库；切换项目会在采集开始前完成。",
+                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(8, 10))
+
+        result = {"ok": False}
+        btns = tk.Frame(frame, bg=CARD)
+        btns.pack(anchor="e")
+
+        def confirm() -> None:
+            if choice.get() == "other" and not other_var.get():
+                messagebox.showwarning("选择项目", "请选择一个已有项目。", parent=dlg)
+                return
+            result["ok"] = True
+            dlg.destroy()
+
+        def cancel() -> None:
+            dlg.destroy()
+
+        tk.Button(btns, text="取消", width=8, command=cancel, bg="#E5E7EB",
+                  fg=INK, relief="flat", font=UI).pack(side="left", padx=(0, 8))
+        tk.Button(btns, text="确定", width=8, command=confirm, bg="#1F4E78",
+                  fg="white", relief="flat", font=UI).pack(side="left")
+        dlg.bind("<Return>", lambda _e: confirm())
+        dlg.bind("<Escape>", lambda _e: cancel())
+        dlg.update_idletasks()
+        try:
+            x = app.winfo_rootx() + max(40, (app.winfo_width() - dlg.winfo_width()) // 2)
+            y = app.winfo_rooty() + max(40, (app.winfo_height() - dlg.winfo_height()) // 3)
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        dlg.grab_set()
+        dlg.wait_window()
+        if not result["ok"]:
+            return False
+
+        mode = choice.get()
+        if mode == "current":
+            rec = current
+        elif mode == "other":
+            rec = next((p for p in app.project_store.projects
+                        if p.get("name") == other_var.get()), None)
+        else:
+            rec = app.ensure_temp_project()
+        if rec is None:
+            messagebox.showerror("选择项目", "没有找到目标项目，请重试。")
+            return False
+        if str(rec.get("name") or "").strip() == cloud.CLOUD_PROJECT_NAME:
+            messagebox.showwarning("不能写入阿里云采集项目",
+                                   "「阿里云采集」项目只用于云端拉取，不能写入实时采集数据。")
+            return False
+        if rec["id"] != app.current_project["id"]:
+            app.switch_project(rec["id"])
+        try:
+            self.app.log_event("INFO", "project", "project.realtime_target",
+                               f"实时采集目标项目：{PROJECT_NAME}",
+                               {"project": PROJECT_NAME, "database": str(_project_db())})
+        except Exception:
+            pass
+        self.log("info", f"实时采集目标项目：{PROJECT_NAME}（数据库：{_project_db()}）")
+        return True
+
+    def _auto_follow_latest(self) -> None:
+        """有新样本时把设备下拉与曲线切到刚收到数据的那台设备。"""
+        if not self.rec:
+            return
+        rows = self.rec.snapshot()
+        if not rows:
+            return
+        last = rows[-1]
+        key = self._device_key(last)
+        sig = (id(self.rec), len(rows), last.get("ts"), key)
+        if sig == getattr(self, "_follow_sig", None):
+            return
+        self._follow_sig = sig
+        self.rows()                      # 先刷新设备标签和下拉框可选值
+        label = next((lbl for lbl, k in getattr(self, "_dev_labels", {}).items()
+                      if k == key), key)
+        if self.var_dev.get() != label:
+            self.var_dev.set(label)
+            self._on_view_changed()
+            self.log("info", f"自动跟随最新数据设备：{label}")
+
+    def _auto_follow_tick(self) -> None:
+        try:
+            self._auto_follow_latest()
+        except Exception:
+            pass
+        try:
+            if self.winfo_exists():
+                self.after(500, self._auto_follow_tick)
+        except Exception:
+            pass
+
     def list_ports(self) -> None:
         ports = []
         try:
@@ -1858,6 +2022,7 @@ class MonitorTab(ttk.Frame):
         use_db = bool(self.var_db.get()) if db_enabled is None else bool(db_enabled)
         db_path = str(_project_db()) if use_db else None
         self.rec = monitor.Recorder(str(csv_path), db_path=db_path)
+        self._follow_sig = None
         return self.rec
 
     def _serial_event(self, level: str, category: str, event: str, message: str,
@@ -1895,6 +2060,12 @@ class MonitorTab(ttk.Frame):
                        prefix: str = "采集",
                        db_enabled: bool | None = None) -> bool:
         """打开共享串口（v1.42：若 UTC 软件已打开串口，则桥接 UTC 软件收发）。"""
+        if str(PROJECT_NAME or "").strip() == cloud.CLOUD_PROJECT_NAME:
+            messagebox.showwarning(
+                "实时采集目标不允许",
+                "「阿里云采集」项目只用于云端拉取，不能写入实时采集数据。\n"
+                "请切换到其他项目，或选择临时项目后再开始采集。")
+            return False
         bridge_info = None
         try:
             bridge_info = ub.find_open_bridge()
@@ -2013,6 +2184,8 @@ class MonitorTab(ttk.Frame):
         if not port:
             messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。")
             self.app.log_event("WARNING", "serial", "serial.port_empty", "没有选择串口端口")
+            return False
+        if not self._choose_realtime_target():
             return False
         return self._launch_serial(port, baud, dbits, parity, stop,
                                    self.var_flow.get(), source="console")
@@ -2135,6 +2308,7 @@ class MonitorTab(ttk.Frame):
                 self.dot.configure(fg="#DC2626")
                 self.log("info", f"采集线程已退出：{reason}")
                 self.app.say("串口已断开，按钮已复位")
+            self._auto_follow_latest()
             self._refresh_series_controls()
             self.redraw()
             self.update_meta()
@@ -3102,6 +3276,8 @@ class DatabaseTab(ttk.Frame):
         self.cb_type.bind("<<ComboboxSelected>>", lambda _e: self._on_type_changed())
         ttk.Label(left, text="也可在左侧项目树中展开项目，点击板类型直接打开",
                   style="Sub.TLabel", wraplength=180, justify="left").pack(anchor="w", pady=(0, 4))
+        ttk.Button(left, text="转移到其他项目…", command=self.transfer_selected).pack(
+            fill="x", pady=(0, 4))
         cols = ("board", "type", "n", "first", "last")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", height=14,
                                  selectmode="extended")
@@ -3305,6 +3481,119 @@ class DatabaseTab(ttk.Frame):
         self.refresh()
         self._sync_project_sidebar()
         self.app.say(f"已删除板 {board}（{gone:,} 条）")
+
+    def transfer_selected(self) -> None:
+        """把左侧多选的采集板（连同样本和应答）转移到另一个项目。"""
+        if self.conn is None:
+            return
+        sel = [self.tree.item(i, "values")[0] for i in self.tree.selection()]
+        names = []
+        for s in sel:
+            if s and s != "（全部）" and s not in names:
+                names.append(s)
+        if not names:
+            messagebox.showinfo(
+                "转移到其他项目",
+                "先在左边按住 Ctrl/Shift 选中至少一块具体的采集板（「（全部）」不算）。",
+                parent=self)
+            return
+        current_id = str(getattr(self.app, "current_project", {}).get("id") or "")
+        targets = [p for p in self.app.project_store.projects
+                   if str(p.get("id") or "") != current_id]
+        if not targets:
+            messagebox.showinfo(
+                "转移到其他项目",
+                "当前只有这一个项目。请先在左侧新建一个项目，再回来转移。",
+                parent=self)
+            return
+        counts = {n: db.count_samples(self.conn, n) for n in names}
+        dlg = tk.Toplevel(self)
+        dlg.title("转移到其他项目")
+        dlg.transient(self.winfo_toplevel())
+        dlg.resizable(False, False)
+        box = ttk.Frame(dlg, padding=14)
+        box.pack(fill="both", expand=True)
+        ttk.Label(
+            box,
+            text=f"将把下列 {len(names)} 块采集板从项目「{PROJECT_NAME}」转移到：\n"
+                 + "、".join(f"{n}（{counts[n]:,} 条）" for n in names[:8])
+                 + ("…" if len(names) > 8 else ""),
+            justify="left", wraplength=440).pack(anchor="w")
+        ttk.Label(box, text="目标项目：").pack(anchor="w", pady=(12, 2))
+        var_target = tk.StringVar(value=targets[0]["name"])
+        cb = ttk.Combobox(box, textvariable=var_target, state="readonly",
+                          values=[p["name"] for p in targets], width=38)
+        cb.pack(fill="x")
+        ttk.Label(
+            box,
+            text="所选板的样本与应答报文会一起移动；目标项目里已有相同主板号或完整板号时会被拒绝。",
+            style="Sub.TLabel", justify="left", wraplength=440).pack(anchor="w", pady=(8, 0))
+        chosen = {"rec": None}
+
+        def confirm() -> None:
+            name = var_target.get().strip()
+            rec = next((p for p in targets if p.get("name") == name), None)
+            if rec is None:
+                messagebox.showwarning("转移到其他项目", "请选择目标项目。", parent=dlg)
+                return
+            chosen["rec"] = rec
+            dlg.destroy()
+
+        btns = ttk.Frame(box)
+        btns.pack(anchor="e", pady=(14, 0))
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="转移…", command=confirm).pack(side="right", padx=(0, 6))
+        dlg.bind("<Return>", lambda _e: confirm())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.update_idletasks()
+        try:
+            x = self.winfo_toplevel().winfo_rootx() + 160
+            y = self.winfo_toplevel().winfo_rooty() + 120
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        dlg.grab_set()
+        try:
+            cb.focus_set()
+        except Exception:
+            pass
+        self.wait_window(dlg)
+        target = chosen["rec"]
+        if target is None:
+            return
+        total = sum(counts.values())
+        if not messagebox.askyesno(
+                "确认转移采集板",
+                f"来源项目：{PROJECT_NAME}\n目标项目：{target['name']}\n"
+                f"采集板：{'、'.join(names)}\n合计读数：{total:,} 条\n\n"
+                "读数、板信息和应答报文会从来源项目移动到目标项目（不可撤销），"
+                "原始 .txt/.csv 文件不受影响。\n\n确定继续吗？",
+                parent=self):
+            return
+        try:
+            dst_path = pm.project_db_path(self.app.project_store.path_of(target))
+            dst_conn = db.connect(dst_path)
+            try:
+                r = db.transfer_boards(self.conn, dst_conn, names)
+            finally:
+                try:
+                    dst_conn.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            messagebox.showerror("转移失败", str(exc), parent=self)
+            return
+        self.filt = {"t0": None, "t1": None, "conds": []}
+        self.refresh()
+        self._sync_project_sidebar()
+        try:
+            self.app.refresh_db()
+        except Exception:
+            pass
+        text = (f"已把 {r['boards']} 块采集板（{r['moved']:,} 条读数、{r.get('replies', 0):,} 条应答）"
+                f"转移到项目「{target['name']}」")
+        self.app.say(text)
+        messagebox.showinfo("转移完成", text, parent=self)
 
     def _sync_project_sidebar(self) -> None:
         try:
@@ -7586,7 +7875,7 @@ class CloudDeviceDialog(tk.Toplevel):
 
 
 class CloudTab(ttk.Frame):
-    """④ 阿里云采集：通过专用 Chrome 登录会话拉取物联网平台日志并入库。"""
+    """④ 阿里云采集：在软件内输入账号密码后台登录，拉取物联网平台日志并入库。"""
 
     def __init__(self, parent: tk.Misc, app: "App"):
         super().__init__(parent, padding=(10, 8))
@@ -7596,18 +7885,21 @@ class CloudTab(ttk.Frame):
         self._shown_once = False
         self._last_events_sig: object = None
         self._status_lock = threading.Lock()
+        self._login_dialog: tk.Toplevel | None = None
+        self._ui_queue: list = []
         self._build_ui()
         self._load_vars()
         self._refresh_tree(force=True)
         self._refresh_events(force=True)
         self._refresh_buttons()
         self.after(900, self._tick)
+        self.after(40, self._ui_poll)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
         style = self.app
         cfg_frame = tk.LabelFrame(
-            self, text="连接与全局参数（复用专用 Chrome 的阿里云登录会话；不保存密码/令牌）",
+            self, text="连接与全局参数（账号密码在软件内输入，后台无界面登录；不保存密码/令牌）",
             bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=5)
         cfg_frame.pack(fill="x")
 
@@ -7631,7 +7923,7 @@ class CloudTab(ttk.Frame):
         self.var_g_interval = tk.StringVar()
         self.var_g_lookback = tk.StringVar()
         self.var_auto = tk.BooleanVar()
-        self.var_login_status = tk.StringVar(value="未检测登录；首次使用请点击「登录阿里云」")
+        self.var_login_status = tk.StringVar(value="未检测登录；首次使用请点击「账号密码登录」")
         self.var_running = tk.StringVar(value="定时采集：未启动")
 
         entry(0, 0, "实例 ID", self.var_instance, 20)
@@ -7657,7 +7949,7 @@ class CloudTab(ttk.Frame):
         ttk.Checkbutton(row3, text="打开本页时自动启动定时采集", variable=self.var_auto
                         ).pack(side="left", padx=(4, 10))
         ttk.Button(row3, text="保存配置", command=self._on_save).pack(side="left", padx=(0, 6))
-        ttk.Button(row3, text="登录阿里云", command=self._on_open_login).pack(side="left", padx=(0, 6))
+        ttk.Button(row3, text="账号密码登录", command=self._on_open_login).pack(side="left", padx=(0, 6))
         ttk.Button(row3, text="检测登录", command=self._on_check_login).pack(side="left", padx=(0, 6))
         ttk.Button(row3, text="打开阿里云项目目录", command=self._open_project_dir
                    ).pack(side="left", padx=(0, 6))
@@ -7901,30 +8193,199 @@ class CloudTab(ttk.Frame):
 
     # ---------------- login / run / trigger ----------------
     def _ui(self, fn) -> None:
+        # 后台线程只入队，由主线程轮询执行，避免从工作线程直接调用 Tk。
+        self._ui_queue.append(fn)
+
+    def _ui_poll(self) -> None:
+        while self._ui_queue:
+            fn = self._ui_queue.pop(0)
+            try:
+                fn()
+            except Exception:
+                pass
         try:
-            self.after(0, fn)
+            if self.winfo_exists():
+                self.after(40, self._ui_poll)
         except Exception:
             pass
 
     def _on_open_login(self) -> None:
         if not self._save_config(silent=True):
             return
-        self.var_login_status.set("正在打开专用 Chrome…")
-
-        def task() -> None:
+        old = getattr(self, "_login_dialog", None)
+        if old is not None:
             try:
-                info = self.aliyun.open_login()
-                href = str((info or {}).get("href") or "")
-                if "signin.aliyun.com" in href:
-                    text = "已打开阿里云登录页；请在专用 Chrome 中完成登录，然后点击「检测登录」"
-                else:
-                    text = "专用 Chrome 已打开控制台；如显示登录页请先登录，再点击「检测登录」"
-                self._ui(lambda: self.var_login_status.set(text))
-            except Exception as exc:
-                msg = f"打开登录窗口失败：{exc}"
-                self._ui(lambda: self.var_login_status.set(msg))
+                if old.winfo_exists():
+                    old.lift()
+                    old.focus_force()
+                    return
+            except Exception:
+                pass
+            self._login_dialog = None
 
-        threading.Thread(target=task, name="aliyun-open-login", daemon=True).start()
+        dlg = tk.Toplevel(self)
+        self._login_dialog = dlg
+        dlg.title("阿里云账号登录")
+        dlg.configure(bg=BG)
+        dlg.resizable(False, False)
+        try:
+            dlg.transient(self)
+        except Exception:
+            pass
+
+        user_var = tk.StringVar()
+        pwd_var = tk.StringVar()
+        kind_var = tk.StringVar(value="ram")
+        status_var = tk.StringVar(value="请输入账号和密码。登录在后台无界面完成，不会打开浏览器。")
+        state = {"busy": False, "closed": False}
+
+        def close_dialog() -> None:
+            if state["closed"]:
+                return
+            state["closed"] = True
+            try:
+                pwd_var.set("")
+            except Exception:
+                pass
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            if getattr(self, "_login_dialog", None) is dlg:
+                self._login_dialog = None
+
+        tk.Label(dlg, text="阿里云账号登录", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
+        tk.Label(
+            dlg,
+            text="密码只用于本次登录，不保存到配置或日志。若账号需要短信、扫码、图形验证码"
+                 "或其他二次验证，将无法在此自动完成。",
+            bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8),
+            wraplength=500, justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 8))
+
+        form = tk.Frame(dlg, bg=BG)
+        form.pack(fill="x", padx=18)
+        tk.Label(form, text="账号类型", bg=BG, fg=INK, font=UI,
+                 width=10, anchor="e").grid(row=0, column=0, sticky="e", padx=(0, 6), pady=4)
+        type_row = tk.Frame(form, bg=BG)
+        type_row.grid(row=0, column=1, sticky="w")
+        tk.Radiobutton(type_row, text="RAM 用户", variable=kind_var, value="ram",
+                       bg=BG, activebackground=BG, selectcolor="white", font=UI
+                       ).pack(side="left")
+        tk.Radiobutton(type_row, text="主账号", variable=kind_var, value="main",
+                       bg=BG, activebackground=BG, selectcolor="white", font=UI
+                       ).pack(side="left", padx=(14, 0))
+
+        tk.Label(form, text="阿里云账号", bg=BG, fg=INK, font=UI,
+                 width=10, anchor="e").grid(row=1, column=0, sticky="e", padx=(0, 6), pady=4)
+        user_ent = tk.Entry(form, textvariable=user_var, width=44, font=UI,
+                            relief="solid", bd=1, bg="white")
+        user_ent.grid(row=1, column=1, sticky="w", pady=4)
+
+        tk.Label(form, text="密码", bg=BG, fg=INK, font=UI,
+                 width=10, anchor="e").grid(row=2, column=0, sticky="e", padx=(0, 6), pady=4)
+        pwd_ent = tk.Entry(form, textvariable=pwd_var, width=44, font=UI, show="•",
+                           relief="solid", bd=1, bg="white")
+        pwd_ent.grid(row=2, column=1, sticky="w", pady=4)
+
+        tk.Label(
+            dlg,
+            text="RAM 用户格式：用户名@默认域名 或 用户名@企业别名（例如 name@company.onaliyun.com）。",
+            bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), wraplength=510, justify="left",
+        ).pack(anchor="w", padx=18, pady=(7, 3))
+        status_lbl = tk.Label(dlg, textvariable=status_var, bg=BG, fg=SUB,
+                              font=("Microsoft YaHei UI", 8), wraplength=510,
+                              justify="left", anchor="w")
+        status_lbl.pack(fill="x", padx=18, pady=(1, 4))
+
+        btns = tk.Frame(dlg, bg=BG)
+        btns.pack(fill="x", padx=18, pady=(2, 14))
+        btn_cancel = ttk.Button(btns, text="取消", command=close_dialog)
+        btn_cancel.pack(side="right", padx=(6, 0))
+        btn_ok = ttk.Button(btns, text="登录")
+        btn_ok.pack(side="right")
+
+        def submit(_event=None) -> None:
+            if state["busy"] or state["closed"]:
+                return
+            username = user_var.get().strip()
+            password = pwd_var.get()
+            account_type = kind_var.get().strip() or "ram"
+            if not username:
+                status_lbl.configure(fg="#B3261E")
+                status_var.set("请输入阿里云账号。")
+                user_ent.focus_set()
+                return
+            if not password:
+                status_lbl.configure(fg="#B3261E")
+                status_var.set("请输入阿里云密码。")
+                pwd_ent.focus_set()
+                return
+            state["busy"] = True
+            btn_ok.configure(state="disabled")
+            btn_cancel.configure(state="disabled")
+            status_lbl.configure(fg=SUB)
+            status_var.set("正在后台登录阿里云，请稍候…（不会打开浏览器窗口）")
+            self.var_login_status.set("正在后台登录阿里云…")
+
+            def task() -> None:
+                try:
+                    res = self.aliyun.login(username, password, account_type)
+                except Exception as exc:
+                    err = str(exc) or "登录失败"
+
+                    def failed() -> None:
+                        self.var_login_status.set(f"未通过：{err}")
+                        if state["closed"]:
+                            return
+                        try:
+                            pwd_var.set("")
+                            state["busy"] = False
+                            btn_ok.configure(state="normal")
+                            btn_cancel.configure(state="normal")
+                            status_lbl.configure(fg="#B3261E")
+                            status_var.set(f"登录失败：{err}")
+                        except Exception:
+                            pass
+
+                    self._ui(failed)
+                    return
+
+                text = "已处于登录状态，可以开始拉取" if (res or {}).get("already") \
+                    else "登录成功，可以开始拉取"
+
+                def done() -> None:
+                    pwd_var.set("")
+                    self.var_login_status.set(text)
+                    if not state["closed"]:
+                        state["busy"] = False
+                        status_var.set(text)
+                        close_dialog()
+
+                self._ui(done)
+
+            threading.Thread(target=task, name="aliyun-login", daemon=True).start()
+
+        btn_ok.configure(command=submit)
+        user_ent.bind("<Return>", submit)
+        pwd_ent.bind("<Return>", submit)
+        dlg.protocol("WM_DELETE_WINDOW", close_dialog)
+        dlg.update_idletasks()
+        w = max(560, dlg.winfo_reqwidth())
+        h = dlg.winfo_reqheight()
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
+            dlg.geometry(f"{w}x{h}+{x}+{y}")
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.after(100, user_ent.focus_set)
 
     def _on_check_login(self) -> None:
         self.var_login_status.set("正在检测阿里云登录…")

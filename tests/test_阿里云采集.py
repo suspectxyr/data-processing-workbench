@@ -200,6 +200,57 @@ def main():
     check("scheduler stopped", not coll.is_running())
     coll.shutdown()
 
+    # 5.5) v2.1 后台无界面登录：参数校验、headless 启动参数、旧可见 Chrome 自动迁移、收集器转发
+    gw_test = ac.AliyunGateway(ac.default_config())
+    val_errs = 0
+    for u, p, kind in [("", "x", "ram"), ("u", "", "ram"), ("u", "p", "bad")]:
+        try:
+            gw_test.login(u, p, kind)
+        except ac.CloudError:
+            val_errs += 1
+    check("login input validation", val_errs == 3, val_errs)
+
+    captured_args = {}
+    orig_popen, orig_find, orig_up = ac.subprocess.Popen, ac._find_chrome_exe, gw_test._chrome_up
+    gw_test.profile_dir = tmp / "headless_profile"
+    class _FakePopen:
+        def __init__(self, args, **kw):
+            captured_args["args"] = list(args)
+    try:
+        ac._find_chrome_exe = lambda _cfg: "chrome.exe"
+        ac.subprocess.Popen = _FakePopen
+        gw_test._chrome_up = lambda: True
+        gw_test._launch_chrome()
+    finally:
+        ac.subprocess.Popen, ac._find_chrome_exe, gw_test._chrome_up = orig_popen, orig_find, orig_up
+    check("headless chrome launch args", "--headless=new" in captured_args.get("args", [])
+          and f"--user-data-dir={gw_test.profile_dir}" in captured_args.get("args", []),
+          captured_args.get("args", [])[:4])
+
+    calls = []
+    gw_test._chrome_up = lambda: True
+    gw_test._browser_is_headless = lambda: False
+    gw_test._close_browser = lambda: calls.append("close")
+    gw_test._launch_chrome = lambda: calls.append("launch")
+    gw_test._ensure_chrome()
+    check("visible legacy Chrome switched to headless", calls == ["close", "launch"], calls)
+    calls.clear()
+    gw_test._browser_is_headless = lambda: True
+    gw_test._ensure_chrome()
+    check("headless Chrome reused", calls == [], calls)
+
+    class LoginGw(FakeGw):
+        def login(self, username, password, account_type="ram"):
+            self.login_args = (username, password, account_type)
+            return {"ok": True, "already": False}
+    lg = LoginGw()
+    coll2 = ac.AliyunCollector(app_dir, gateway_factory=lambda _c: lg)
+    r_login = coll2.login("user@example.onaliyun.com", "secret", "ram")
+    check("collector login forwarded", r_login.get("ok") and lg.login_args == (
+        "user@example.onaliyun.com", "secret", "ram"), getattr(lg, "login_args", None))
+    check("login event recorded", any("后台登录成功" in e["text"] for e in coll2.snapshot()["events"]))
+    coll2.shutdown()
+
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)
     check("config persisted devices", len(cfg3["devices"]) == 1
