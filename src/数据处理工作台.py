@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.2 · 2026-12-29"
+APP_VERSION = "v2.3 · 2026-12-30"
 
 import pandas as pd  # noqa: E402
 
@@ -7840,7 +7840,7 @@ class CloudDeviceDialog(tk.Toplevel):
         self.grab_set()
 
     def _ok(self) -> None:
-        dev = self.ent_device.get().strip().lower()
+        dev = self.ent_device.get().strip()
         pk = self.ent_pk.get().strip()
         pname = self.ent_pname.get().strip()
         if not dev:
@@ -7923,7 +7923,13 @@ class CloudTab(ttk.Frame):
         self.var_g_interval = tk.StringVar()
         self.var_g_lookback = tk.StringVar()
         self.var_auto = tk.BooleanVar()
-        self.var_login_status = tk.StringVar(value="未检测登录；首次使用请点击「账号密码登录」")
+        try:
+            saved_session = self.aliyun.has_saved_session()
+        except Exception:
+            saved_session = False
+        self.var_login_status = tk.StringVar(
+            value=("已保存上次登录态，打开本页会自动恢复，无需重复输入账号密码"
+                   if saved_session else "未检测登录；首次使用请点击「账号密码登录」"))
         self.var_running = tk.StringVar(value="定时采集：未启动")
 
         entry(0, 0, "实例 ID", self.var_instance, 20)
@@ -8542,13 +8548,14 @@ class CloudTab(ttk.Frame):
             pass
         dlg.after(100, user_ent.focus_set)
 
-    def _on_check_login(self) -> None:
-        self.var_login_status.set("正在检测阿里云登录…")
+    def _on_check_login(self, auto: bool = False) -> None:
+        self.var_login_status.set("正在自动恢复上次登录…" if auto else "正在检测阿里云登录…")
 
         def task() -> None:
             try:
                 self.aliyun.check_login()
-                text = "已登录，可以开始拉取"
+                text = ("已自动恢复上次登录，无需重新输入账号密码" if auto
+                        else "已登录，可以开始拉取")
             except Exception as exc:
                 text = f"未通过：{exc}"
             self._ui(lambda: self.var_login_status.set(text))
@@ -8714,6 +8721,13 @@ class CloudTab(ttk.Frame):
                     self.aliyun.start()
                 except Exception as exc:
                     self.var_login_status.set(f"自动启动失败：{exc}")
+            elif not self.aliyun.is_running():
+                try:
+                    has_saved = self.aliyun.has_saved_session()
+                except Exception:
+                    has_saved = False
+                if has_saved:
+                    self._on_check_login(auto=True)
         self._refresh_tree()
         self._refresh_events()
         self._refresh_buttons()

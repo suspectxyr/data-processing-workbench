@@ -337,6 +337,165 @@ def main():
     aw = probe2._await_login_result(("frame-1",), timeout=1.0, detect_sms=True)
     check("await detects sms page", aw.get("sms_required") is True and aw.get("frame_id") == "frame-1", aw)
 
+    # 5.7) v2.3 DeviceName 保留大小写、PD01 协议（3B 通讯模块前缀、0x31/0xE1、
+    #      加速度网关批量帧与 DATASTART/DATAEND 控制帧）
+    case_cfg = ac.normalize_config({"devices": [
+        {"device": " PD01000000000002 ", "product_key": "g4mtFIiH3hW"}]})
+    check("device name case preserved",
+          case_cfg["devices"][0]["device"] == "PD01000000000002",
+          case_cfg["devices"][0]["device"])
+    gw_case = ac.AliyunGateway(ac.default_config())
+    seen_params = {}
+    gw_case._api_post = lambda action, product, params, allow_refresh=True: (
+        seen_params.update(params)
+        or {"CustomerLog": {"TotalPage": 1, "Logs": {"CustomerLogItem": []}}}
+    )
+    gw_case.fetch_logs("iot-test", "cn-shanghai", "g4mtFIiH3hW",
+                       "PD01000000000002", 1, 2)
+    check("fetch_logs keeps device case",
+          seen_params.get("DeviceName") == "PD01000000000002",
+          seen_params.get("DeviceName"))
+
+    pd01_strain = bytes.fromhex(
+        "02044D170400000000034D31263602090330122645454545454545454545454545454545"
+        "6A30310A01010084008400000000140C0033ED9F03")
+    p_strain = ac.parse_cloud_frame(pd01_strain)
+    check("PD01 strain 0x31 parsed",
+          p_strain["board_full"] == "0400000000034D" and p_strain["module"] == "044D17"
+          and p_strain["cmd"] == 0x31 and len(p_strain["records"]) == 1
+          and p_strain["records"][0]["ts"] == "2026-12-30 09:02:36.260"
+          and p_strain["records"][0]["fields"].get("频率CH1") == 17733,
+          p_strain["records"][:1])
+
+    pd01_e1 = bytes.fromhex(
+        "0204EB16040000000002EBE1221502090330122645454545454545454545454545454545"
+        "6A30310A0101FFDCFFDCFFDCFFD8740C00333B5703")
+    p_e1 = ac.parse_cloud_frame(pd01_e1)
+    check("PD01 strain 0xE1 parsed",
+          p_e1["cmd"] == 0xE1 and p_e1["board_full"] == "040000000002EB"
+          and p_e1["records"][0]["ts"] == "2026-12-30 09:02:15.220",
+          p_e1["records"][:1])
+
+    pd01_batch = bytes.fromhex(
+        "0205D616050000000000D6310293092F0BE0DE49901746502F0B50DE4BE01745D02F0BD0"
+        "DE4A101745602F0BD0DE48901746A02F0B40DE49801748102F0C10DE46001746100044950203")
+    p_batch = ac.parse_cloud_frame(pd01_batch, fallback_ts="2026-12-30 08:46:22.847")
+    first_acc = p_batch["records"][0]["fields"] if p_batch["records"] else {}
+    check("PD01 gateway accel batch parsed",
+          p_batch.get("gateway_batch") is True and p_batch["board_full"] == "050000000000D6"
+          and p_batch["module"] == "05D616" and len(p_batch["records"]) == 6
+          and p_batch.get("gateway_addr") == 0x9309
+          and p_batch["records"][0]["ts"] == "2026-12-30 08:46:22.847"
+          and first_acc.get("X") == 192702 and first_acc.get("Y") == -138087
+          and first_acc.get("Z") == 95333,
+          first_acc)
+    batch_need_ts = False
+    try:
+        ac.parse_cloud_frame(pd01_batch)
+    except ac.CloudParseError as exc:
+        batch_need_ts = "接收时间" in str(exc)
+    check("gateway batch needs receive timestamp", batch_need_ts)
+
+    pd01_end = bytes.fromhex("0205D616050000000000D63144415441454E4400124E5203")
+    p_end = ac.parse_cloud_frame(pd01_end)
+    check("PD01 DATAEND control frame",
+          p_end.get("control") == "DATAEND" and p_end["records"] == [],
+          p_end.get("control"))
+
+    # 5.8) v2.3 登录态跨重启持久化：DPAPI 加密保存会话 Cookie、只补缺失 Cookie
+    probe_profile = tmp / "persist_profile"
+    probe_secret = "dpw-probe-cookie-value-0123456789"
+    probe_cookies = [
+        {"name": "login_aliyunid_ticket", "value": probe_secret, "domain": ".aliyun.com",
+         "path": "/", "secure": True, "httpOnly": True, "sameSite": "None",
+         "session": True, "expires": -1},
+        {"name": "aliyun_lang", "value": "zh", "domain": ".aliyun.com", "path": "/",
+         "secure": True, "httpOnly": False, "sameSite": "None",
+         "expires": time.time() + 3600},
+        {"name": "other_site", "value": "do-not-save", "domain": "example.com",
+         "path": "/", "secure": False, "httpOnly": False},
+    ]
+    session_ok = ac.save_session_file(probe_profile, probe_cookies)
+    session_blob = ac.session_file_path(probe_profile).read_bytes() if session_ok else b""
+    check("session file encrypted",
+          session_ok and probe_secret.encode() not in session_blob
+          and b"login_aliyunid_ticket" not in session_blob,
+          len(session_blob))
+    loaded_session = ac.load_session_cookies(probe_profile)
+    loaded_ticket = next((c for c in loaded_session if c.get("name") == "login_aliyunid_ticket"), {})
+    check("session loads only aliyun cookies",
+          len(loaded_session) == 2 and loaded_ticket.get("value") == probe_secret
+          and "expires" not in loaded_ticket
+          and all("aliyun.com" in str(c.get("domain")) for c in loaded_session),
+          [c.get("name") for c in loaded_session])
+    bad_profile = tmp / "broken_session_profile"
+    bad_profile.mkdir()
+    ac.session_file_path(bad_profile).write_bytes(b"not-a-dpapi-blob")
+    check("corrupt session file ignored", ac.load_session_cookies(bad_profile) == []
+          and ac.has_saved_session(bad_profile) is False)
+
+    class FakeCdp:
+        def __init__(self, cookies):
+            self.cookies = [dict(c) for c in cookies]
+            self.calls = []
+
+        def call(self, method, params=None, timeout=30.0):
+            self.calls.append((method, dict(params or {})))
+            if method == "Network.getAllCookies":
+                return {"cookies": [dict(c) for c in self.cookies]}
+            if method == "Network.setCookies":
+                for c in (params or {}).get("cookies", []):
+                    self.cookies.append(dict(c))
+                return {}
+            return {}
+
+        def close(self):
+            pass
+
+    gw_save = ac.AliyunGateway({**ac.default_config(), "profile_dir": str(probe_profile)})
+    gw_save._cdp = FakeCdp(probe_cookies)
+    check("session not saved before auth", gw_save.save_session_state() is False)
+    gw_save._session_authenticated = True
+    saved_after_auth = gw_save.save_session_state()
+    check("session saved after auth", saved_after_auth and ac.has_saved_session(probe_profile))
+
+    existing_cookie = {
+        "name": "aliyun_lang", "value": "newer", "domain": ".aliyun.com", "path": "/",
+        "secure": True, "httpOnly": False, "sameSite": "None", "expires": time.time() + 7200,
+    }
+    restore_cdp = FakeCdp([existing_cookie])
+    gw_restore = ac.AliyunGateway({**ac.default_config(), "profile_dir": str(probe_profile)})
+    gw_restore._cdp = restore_cdp
+    restored = gw_restore._restore_session_cookies()
+    set_calls = [p for m, p in restore_cdp.calls if m == "Network.setCookies"]
+    restored_cookies = (set_calls[0].get("cookies") if set_calls else [])
+    check("restore only missing session cookies",
+          restored == 1 and len(set_calls) == 1 and len(restored_cookies) == 1
+          and restored_cookies[0].get("name") == "login_aliyunid_ticket"
+          and restored_cookies[0].get("value") == probe_secret,
+          [c.get("name") for c in restored_cookies])
+
+    class PersistGw(FakeGw):
+        def __init__(self):
+            super().__init__()
+            self.saved = 0
+            self.closed = 0
+
+        def save_session_state(self):
+            self.saved += 1
+            return True
+
+        def close(self):
+            self.closed += 1
+
+    persist_gw = PersistGw()
+    coll4 = ac.AliyunCollector(app_dir, gateway_factory=lambda _c: persist_gw)
+    coll4._get_gateway()
+    coll4.shutdown()
+    check("collector saves login state before closing browser",
+          persist_gw.saved >= 1 and persist_gw.closed == 1,
+          [persist_gw.saved, persist_gw.closed])
+
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)
     check("config persisted devices", len(cfg3["devices"]) == 1

@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.2）。
+"""阿里云物联网平台日志拉取（v2.3）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态，**不保存**账号密码/令牌到配置；
 支持登录后手机短信验证码：软件内点击发送验证码并提交 6 位验证码完成登录。
+登录成功后将阿里云 Cookie（含会话 Cookie）用 Windows 当前用户的 DPAPI 加密保存，
+下次启动自动恢复，关闭工作台再打开无需重复登录。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
-解析后写入独立项目「阿里云采集」的分类型样本表。
+支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
+网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import datetime as dt
 import json
 import os
@@ -64,6 +68,190 @@ def default_profile_dir() -> str:
     return str(Path(base) / "DataProcessingWorkbench" / "aliyun_browser")
 
 
+SESSION_FILE_NAME = "aliyun_session.dat"
+_SESSION_VERSION = 1
+_SESSION_ENTROPY = b"DataProcessingWorkbench.aliyun.session.v1"
+_SESSION_COOKIE_DOMAINS = ("aliyun.com", "aliyuncs.com", "alibabacloud.com", "onaliyun.com")
+
+
+def session_file_path(profile_dir: str | Path) -> Path:
+    """保存阿里云登录 Cookie 快照的加密文件（位于专用 Chrome 配置目录）。"""
+    return Path(profile_dir) / SESSION_FILE_NAME
+
+
+def _is_aliyun_cookie_domain(domain: str) -> bool:
+    d = str(domain or "").strip().lower().lstrip(".")
+    if not d:
+        return False
+    return any(d == root or d.endswith("." + root) for root in _SESSION_COOKIE_DOMAINS)
+
+
+def _dpapi_transform(data: bytes, protect: bool) -> bytes:
+    """用当前 Windows 用户的 DPAPI 加密/解密数据，仅本机本用户可解密。"""
+    if os.name != "nt":
+        raise CloudError("当前系统不支持用 Windows DPAPI 保存阿里云登录态")
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.c_void_p)]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    blob_ptr = ctypes.POINTER(_DataBlob)
+    crypt32.CryptProtectData.argtypes = [
+        blob_ptr, ctypes.c_wchar_p, blob_ptr, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_uint32, blob_ptr,
+    ]
+    crypt32.CryptProtectData.restype = ctypes.c_int
+    crypt32.CryptUnprotectData.argtypes = [
+        blob_ptr, ctypes.POINTER(ctypes.c_wchar_p), blob_ptr, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_uint32, blob_ptr,
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    raw = bytes(data or b"")
+    in_buf = ctypes.create_string_buffer(raw, max(1, len(raw)))
+    in_blob = _DataBlob(len(raw), ctypes.cast(in_buf, ctypes.c_void_p))
+    ent_buf = ctypes.create_string_buffer(_SESSION_ENTROPY, len(_SESSION_ENTROPY))
+    ent_blob = _DataBlob(len(_SESSION_ENTROPY), ctypes.cast(ent_buf, ctypes.c_void_p))
+    out_blob = _DataBlob()
+    if protect:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob), "DataProcessingWorkbench Aliyun session",
+            ctypes.byref(ent_blob), None, None, 0x01, ctypes.byref(out_blob),
+        )
+    else:
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, ctypes.byref(ent_blob),
+            None, None, 0x01, ctypes.byref(out_blob),
+        )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise CloudError(f"Windows DPAPI 处理阿里云登录态失败（错误码 {err}）")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _clean_session_cookie(raw: dict) -> dict | None:
+    """只保留恢复登录所需的阿里云 Cookie 字段，不保存浏览器内部元数据。"""
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "")
+    domain = str(raw.get("domain") or "")
+    if not name or not _is_aliyun_cookie_domain(domain):
+        return None
+    cookie = {
+        "name": name,
+        "value": str(raw.get("value") or ""),
+        "domain": domain,
+        "path": str(raw.get("path") or "/"),
+        "secure": bool(raw.get("secure")),
+        "httpOnly": bool(raw.get("httpOnly")),
+    }
+    same_site = str(raw.get("sameSite") or "")
+    if same_site in ("Strict", "Lax", "None"):
+        cookie["sameSite"] = same_site
+    try:
+        expires = float(raw.get("expires"))
+    except (TypeError, ValueError):
+        expires = -1.0
+    if expires > 0:
+        cookie["expires"] = expires
+    return cookie
+
+
+def _session_cookie_key(cookie: dict) -> tuple[str, str, str]:
+    return (
+        str(cookie.get("name") or ""),
+        str(cookie.get("domain") or "").lower().lstrip("."),
+        str(cookie.get("path") or "/"),
+    )
+
+
+def save_session_file(profile_dir: str | Path, cookies: list[dict]) -> bool:
+    """把阿里云 Cookie 快照加密并原子写入专用配置目录；失败返回 False。"""
+    clean = [c for c in (_clean_session_cookie(x) for x in (cookies or [])) if c]
+    if not clean:
+        return False
+    payload = json.dumps({
+        "version": _SESSION_VERSION,
+        "saved_at": int(time.time()),
+        "cookies": clean,
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        blob = _dpapi_transform(payload, True)
+        path = session_file_path(profile_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def load_session_cookies(profile_dir: str | Path) -> list[dict]:
+    """读取并解密上次保存的阿里云 Cookie 快照；缺失或损坏时返回空列表。"""
+    path = session_file_path(profile_dir)
+    try:
+        if not path.is_file():
+            return []
+        data = json.loads(_dpapi_transform(path.read_bytes(), False).decode("utf-8"))
+        if int((data or {}).get("version") or 0) != _SESSION_VERSION:
+            return []
+        out: list[dict] = []
+        for raw in data.get("cookies") or []:
+            cookie = _clean_session_cookie(raw)
+            if cookie:
+                out.append(cookie)
+        return out
+    except Exception:
+        return []
+
+
+def has_saved_session(profile_dir: str | Path) -> bool:
+    return bool(load_session_cookies(profile_dir))
+
+
+def _cookie_to_cdp_param(cookie: dict) -> dict:
+    """把保存的 Cookie 转成 Network.setCookies 参数。"""
+    domain = str(cookie.get("domain") or "")
+    host = domain.lstrip(".").lower()
+    scheme = "https" if cookie.get("secure") else "http"
+    param: dict = {
+        "name": str(cookie.get("name") or ""),
+        "value": str(cookie.get("value") or ""),
+        "url": f"{scheme}://{host}/",
+        "domain": domain,
+        "path": str(cookie.get("path") or "/"),
+        "secure": bool(cookie.get("secure")),
+        "httpOnly": bool(cookie.get("httpOnly")),
+    }
+    same_site = str(cookie.get("sameSite") or "")
+    if same_site in ("Strict", "Lax", "None"):
+        param["sameSite"] = same_site
+    try:
+        expires = float(cookie.get("expires"))
+    except (TypeError, ValueError):
+        expires = -1.0
+    if expires > 0:
+        param["expires"] = expires
+    return param
+
+
 def default_config() -> dict:
     return {
         "instance_id": "",
@@ -114,7 +302,10 @@ def _to_float(value: Any, default: float, low: float | None = None, high: float 
 def _normalize_device(raw: dict, defaults: dict | None = None) -> dict:
     defaults = defaults or {}
     d = dict(raw or {})
-    d["device"] = str(d.get("device") or d.get("device_name") or "").strip().lower()
+    # 阿里云 GetCustomerLog 的 DeviceName 区分大小写（例如 PD01000000000002），
+    # 这里必须保留用户输入/阿里云返回的原始大小写；_device_key 才用不区分
+    # 大小写的键做去重与界面定位。
+    d["device"] = str(d.get("device") or d.get("device_name") or "").strip()
     d["product_key"] = str(d.get("product_key") or defaults.get("product_key") or "").strip()
     d["product_name"] = str(d.get("product_name") or defaults.get("product_name") or "").strip()
     d["enabled"] = bool(d.get("enabled", True))
@@ -139,7 +330,7 @@ def normalize_config(raw: dict | None) -> dict:
     cfg["region_id"] = str(cfg.get("region_id") or "cn-shanghai").strip() or "cn-shanghai"
     cfg["product_key"] = str(cfg.get("product_key") or "").strip()
     cfg["product_name"] = str(cfg.get("product_name") or "").strip()
-    cfg["device_name"] = str(cfg.get("device_name") or "").strip().lower()
+    cfg["device_name"] = str(cfg.get("device_name") or "").strip()
     cfg["chrome_path"] = str(cfg.get("chrome_path") or "").strip()
     cfg["profile_dir"] = str(cfg.get("profile_dir") or default_profile_dir()).strip() or default_profile_dir()
     cfg["port"] = _to_int(cfg.get("port"), 9222, 1024, 65535)
@@ -404,6 +595,7 @@ class AliyunGateway:
         self._page_url = ""
         self._last_req = 0.0
         self._sms_frame_id: str | None = None
+        self._session_authenticated = False
 
     # ---- Chrome / CDP management ----
     def _base(self) -> str:
@@ -432,6 +624,10 @@ class AliyunGateway:
 
     def _close_browser(self) -> None:
         """关闭专用配置目录的 Chrome（包括旧版可见窗口），为后台登录腾出 profile。"""
+        try:
+            self.save_session_state()
+        except Exception:
+            pass
         self._close_cdp()
         if not self._chrome_up():
             return
@@ -558,6 +754,7 @@ class AliyunGateway:
             self._cdp.call("Network.enable", {"maxPostDataSize": 65536})
             self._cdp.call("Page.enable")
             self._cdp.call("Runtime.enable")
+            self._restore_session_cookies()
         except Exception:
             self._close_cdp()
             raise
@@ -570,6 +767,68 @@ class AliyunGateway:
                 pass
         self._cdp = None
         self._template = None
+
+    def _restore_session_cookies(self) -> int:
+        """把上次保存的会话 Cookie 补回当前 Chrome，只补缺失的，不覆盖浏览器较新的值。"""
+        with self._lock:
+            if self._cdp is None:
+                return 0
+            saved = load_session_cookies(self.profile_dir)
+            if not saved:
+                return 0
+            try:
+                res = self._cdp.call("Network.getAllCookies", timeout=10.0)
+            except Exception:
+                return 0
+            existing = {
+                _session_cookie_key(c)
+                for c in (res.get("cookies") or []) if isinstance(c, dict)
+            }
+            now = time.time()
+            params: list[dict] = []
+            for cookie in saved:
+                if _session_cookie_key(cookie) in existing:
+                    continue
+                try:
+                    expires = float(cookie.get("expires"))
+                except (TypeError, ValueError):
+                    expires = -1.0
+                if expires > 0 and expires < now + 5:
+                    continue
+                params.append(_cookie_to_cdp_param(cookie))
+            if not params:
+                return 0
+            try:
+                self._cdp.call("Network.setCookies", {"cookies": params}, timeout=15.0)
+            except Exception:
+                return 0
+            return len(params)
+
+    def save_session_state(self, force: bool = False) -> bool:
+        """登录成功后保存阿里云相关 Cookie（DPAPI 加密，含会话 Cookie）。
+
+        密码和短信验证码不在此列；未确认已登录时默认不写，避免把登录页
+        的无会话状态覆盖掉上次可用的登录态。
+        """
+        with self._lock:
+            if not force and not self._session_authenticated:
+                return False
+            if self._cdp is None:
+                return False
+            try:
+                res = self._cdp.call("Network.getAllCookies", timeout=10.0)
+            except Exception:
+                return False
+            cookies = [
+                c for c in (res.get("cookies") or [])
+                if isinstance(c, dict) and _is_aliyun_cookie_domain(str(c.get("domain") or ""))
+            ]
+            if not cookies:
+                return False
+            try:
+                return save_session_file(self.profile_dir, cookies)
+            except Exception:
+                return False
 
     def _eval(self, expr: str, timeout: float = 30.0) -> Any:
         if self._cdp is None:
@@ -910,6 +1169,11 @@ class AliyunGateway:
                 raise LoginRequired("阿里云未登录或登录已失效；请点击「账号密码登录」完成登录")
             raise CloudError("未能从阿里云控制台获取会话令牌；请点击「账号密码登录」确认已登录")
         self._template = captured
+        self._session_authenticated = True
+        try:
+            self.save_session_state()
+        except Exception:
+            pass
 
     def _ensure_template(self) -> None:
         if self._cdp is None:
@@ -1251,7 +1515,7 @@ class AliyunGateway:
                 "ProductKey": product_key,
                 "Status": "",
                 "BizCode": "uplink",
-                "DeviceName": str(device).strip().lower(),
+                "DeviceName": str(device).strip(),
                 "StartTime": str(int(start_ts)),
                 "EndTime": str(int(end_ts)),
             }
@@ -1289,7 +1553,7 @@ class AliyunGateway:
             self._close_cdp()
 
     def shutdown_browser(self) -> None:
-        """退出软件时关闭后台无界面 Chrome，登录 Cookie 保留在专用 profile。"""
+        """退出软件时先加密保存登录 Cookie，再关闭后台无界面 Chrome。"""
         with self._lock:
             self._close_browser()
 
@@ -1297,21 +1561,19 @@ class AliyunGateway:
 # 原始报文解析
 # ---------------------------------------------------------------------------
 
-def parse_cloud_frame(raw: bytes) -> dict:
-    """解析阿里云下发的 0x31 定时采集二进制帧。
-
-    帧结构：02 + 7B完整主板号 + 31 + N×(8B设备BCD时间 + payload) + 5B帧尾(末字节03)。
-    """
-    raw = bytes(raw or b"")
-    if len(raw) < 14:
+def _parse_cloud_layout(raw: bytes, prefix_len: int, allow_e1: bool,
+                        fallback_ts: str | None) -> dict:
+    """按一种头部布局解析；旧款无通讯模块前缀，PD01 多 3 字节通讯模块标识。"""
+    board_off = 1 + prefix_len
+    cmd_off = board_off + 7
+    if len(raw) < cmd_off + 6:
         raise CloudParseError(f"报文过短（{len(raw)} 字节）")
-    if raw[0] != 0x02:
-        raise CloudParseError(f"报文头不是 0x02（实际 0x{raw[0]:02X}）")
-    full = raw[1:8].hex().upper()
+    full = raw[board_off:cmd_off].hex().upper()
     code = int(full[:2], 16)
-    cmd = raw[8]
-    if cmd != 0x31:
-        raise CloudParseError(f"非定时采集帧（命令 0x{cmd:02X}），当前仅解析 0x31")
+    cmd = raw[cmd_off]
+    allowed_cmds = (0x31, 0xE1) if allow_e1 else (0x31,)
+    if cmd not in allowed_cmds:
+        raise CloudParseError(f"非定时采集帧（命令 0x{cmd:02X}）")
     if code not in ep.SENSORS:
         raise CloudParseError(f"未知板类型 0x{code:02X}（完整板号 {full}）")
     payload_len = int(ep.payload_len(full) or 0)
@@ -1319,36 +1581,106 @@ def parse_cloud_frame(raw: bytes) -> dict:
         raise CloudParseError(f"类型 0x{code:02X} 缺少协议 payload 定义")
     if raw[-1] != 0x03:
         raise CloudParseError(f"帧尾不是 0x03（实际 0x{raw[-1]:02X}）")
-    step = 8 + payload_len
-    body = raw[9:-5]
-    if not body or len(body) % step != 0:
-        raise CloudParseError(f"payload 长度 {len(body)} 不是单组 {step} 字节的整数倍")
-    records: list[dict] = []
-    for off in range(0, len(body), step):
-        chunk = body[off:off + step]
-        ts = ep._bcd_time(chunk[:8])
-        try:
-            dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S.%f")
-        except Exception as exc:
-            raise CloudParseError(f"设备时间戳无效: {ts}") from exc
-        values = ep.parse_payload(full, chunk[8:8 + payload_len])
-        if not isinstance(values, dict):
-            raise CloudParseError("协议解析结果不是字典")
-        if values.get("错误"):
-            raise CloudParseError(str(values["错误"]))
-        records.append({
-            "ts": ts,
-            "fields": values,
-            "payload_hex": chunk[8:].hex().upper(),
-        })
-    return {
+    module = raw[1:board_off].hex().upper() if prefix_len else ""
+    body = raw[cmd_off + 1:-5]
+    result = {
         "board_full": full,
         "board_no": full[-4:],
         "board_type": code,
         "cmd": cmd,
-        "records": records,
+        "module": module,
         "raw_hex": raw.hex().upper(),
     }
+    # 网关数据流开始/结束标记（DATASTART / DATAEND），不是传感器样本。
+    if body.startswith(b"DATA"):
+        marker = body.decode("ascii", "ignore").strip("\x00")
+        if marker in ("DATASTART", "DATAEND"):
+            return {**result, "records": [], "control": marker}
+
+    step = 8 + payload_len
+    if body and len(body) % step == 0:
+        records: list[dict] = []
+        timestamp_ok = True
+        for off in range(0, len(body), step):
+            chunk = body[off:off + step]
+            ts = ep._bcd_time(chunk[:8])
+            try:
+                dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S.%f")
+            except Exception:
+                timestamp_ok = False
+                break
+            values = ep.parse_payload(full, chunk[8:8 + payload_len])
+            if not isinstance(values, dict):
+                raise CloudParseError("协议解析结果不是字典")
+            if values.get("错误"):
+                raise CloudParseError(str(values["错误"]))
+            records.append({
+                "ts": ts,
+                "fields": values,
+                "payload_hex": chunk[8:].hex().upper(),
+            })
+        if timestamp_ok and records:
+            return {**result, "records": records}
+
+    # PD01 加速度网关会把多组 9 字节加速度值批量上报：载荷为
+    # 02 + 2B 流内偏移 + N×9B 加速度，没有逐条设备时间；用消息接收时间作为
+    # 批次时间，同时间戳的多组读数由数据库按 seq 顺序完整保留。
+    if (prefix_len == 3 and cmd == 0x31 and code == 0x05
+            and payload_len == 9 and body[:1] == b"\x02"
+            and len(body) >= 12 and (len(body) - 3) % 9 == 0):
+        if not fallback_ts:
+            raise CloudParseError("网关批量加速度帧缺少接收时间，无法确定采样时间")
+        batch_records: list[dict] = []
+        for off in range(3, len(body), 9):
+            chunk = body[off:off + 9]
+            values = ep.parse_payload(full, chunk)
+            if not isinstance(values, dict):
+                raise CloudParseError("加速度解析结果不是字典")
+            if values.get("错误"):
+                raise CloudParseError(str(values["错误"]))
+            batch_records.append({
+                "ts": fallback_ts,
+                "fields": values,
+                "payload_hex": chunk.hex().upper(),
+            })
+        return {
+            **result,
+            "records": batch_records,
+            "gateway_batch": True,
+            "gateway_addr": int.from_bytes(body[1:3], "big"),
+        }
+    raise CloudParseError(
+        f"报文内容与类型 0x{code:02X} 不匹配（命令 0x{cmd:02X}，载荷 {len(body)} 字节）"
+    )
+
+
+def parse_cloud_frame(raw: bytes, fallback_ts: str | None = None) -> dict:
+    """解析阿里云下发的定时采集二进制帧。
+
+    支持两种布局：
+      旧款：02 + 7B完整主板号 + 命令 + N×(8B设备BCD时间 + payload) + 5B帧尾；
+      PD01：02 + 3B通讯模块标识 + 7B完整主板号 + 命令 + 数据 + 5B帧尾。
+    PD01 同时兼容 0x31/0xE1 两种数据命令，以及加速度网关的批量 9 字节采样帧
+    （批量帧无逐条设备时间，使用消息接收时间 fallback_ts）。
+    """
+    raw = bytes(raw or b"")
+    if len(raw) < 14:
+        raise CloudParseError(f"报文过短（{len(raw)} 字节）")
+    if raw[0] != 0x02:
+        raise CloudParseError(f"报文头不是 0x02（实际 0x{raw[0]:02X}）")
+    errors: list[CloudParseError] = []
+    for prefix_len, allow_e1 in ((0, False), (3, True)):
+        try:
+            return _parse_cloud_layout(raw, prefix_len, allow_e1, fallback_ts)
+        except CloudParseError as exc:
+            errors.append(exc)
+    legacy_cmd = raw[8] if len(raw) > 8 else -1
+    pd01_cmd = raw[11] if len(raw) > 11 else -1
+    if legacy_cmd == 0x31:
+        raise errors[0]
+    if pd01_cmd in (0x31, 0xE1):
+        raise errors[1]
+    raise errors[-1]
 
 
 def _board_hint(raw: bytes) -> tuple[str, str, int, str]:
@@ -1438,6 +1770,16 @@ def _utc_from_ms(ms: int) -> str:
         return ""
 
 
+def _local_from_ms(ms: int) -> str:
+    """毫秒时间戳转本地时间（用于没有设备时间的网关批量帧）。"""
+    if ms <= 0:
+        return ""
+    try:
+        return dt.datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    except Exception:
+        return ""
+
+
 class AliyunCollector:
     """配置、调度、拉取、解析入库与原始留档的统一控制器。"""
 
@@ -1490,6 +1832,12 @@ class AliyunCollector:
         gw = self._gateway
         self._gateway = None
         if gw is not None:
+            saver = getattr(gw, "save_session_state", None)
+            if callable(saver):
+                try:
+                    saver()
+                except Exception:
+                    pass
             try:
                 gw.close()
             except Exception:
@@ -1518,6 +1866,13 @@ class AliyunCollector:
             if self._gateway is None:
                 self._gateway = self._gateway_factory(self.config)
             return self._gateway
+
+    def has_saved_session(self) -> bool:
+        """是否存在可恢复的阿里云登录态（不代表阿里云服务器仍认可该会话）。"""
+        try:
+            return has_saved_session(self.config.get("profile_dir") or default_profile_dir())
+        except Exception:
+            return False
 
     def ensure_project(self) -> tuple[Path, Path]:
         with self._lock:
@@ -1719,7 +2074,7 @@ class AliyunCollector:
         if dev is None:
             raise CloudError("设备不存在或已删除")
         cfg = dict(self.config)
-        device = str(dev.get("device") or "").lower()
+        device = str(dev.get("device") or "").strip()
         product_key = str(dev.get("product_key") or "").strip()
         instance = str(cfg.get("instance_id") or "").strip()
         region = str(cfg.get("region_id") or "cn-shanghai").strip()
@@ -1731,7 +2086,7 @@ class AliyunCollector:
         lookback = _to_int(dev.get("lookback_min"), 15, 1, 1440)
         start_ts = int(now - lookback * 60)
         end_ts = int(now) + 1
-        fetched = new_ids = skipped_dup = parse_errors = samples_new = 0
+        fetched = new_ids = skipped_dup = parse_errors = samples_new = control_frames = 0
         error_text = ""
         note_parts: list[str] = []
         conn = None
@@ -1743,8 +2098,8 @@ class AliyunCollector:
             # 只处理本设备日志，防止接口返回旁路设备数据
             filtered = []
             for item in logs:
-                dn = str(item.get("DeviceName") or item.get("deviceName") or "").lower()
-                if dn and dn != device:
+                dn = str(item.get("DeviceName") or item.get("deviceName") or "").strip()
+                if dn and dn.casefold() != device.casefold():
                     continue
                 filtered.append(item)
             logs = filtered
@@ -1770,7 +2125,7 @@ class AliyunCollector:
                 gen_ms = _to_int(detail.get("GenerateTime") or item.get("GenerateTime"), 0, 0)
                 trace_id = str(detail.get("TraceId") or item.get("TraceId") or "")
                 topic = str(detail.get("TopicFullName") or item.get("TopicFullName") or "")
-                dn = str(detail.get("DeviceName") or item.get("DeviceName") or device).lower()
+                dn = str(detail.get("DeviceName") or item.get("DeviceName") or device).strip()
                 fetched_at = _local_now()
                 raw = b""
                 decode_err = ""
@@ -1800,7 +2155,10 @@ class AliyunCollector:
                 parse_err = decode_err
                 if not parse_err:
                     try:
-                        parsed = parse_cloud_frame(raw)
+                        parsed = parse_cloud_frame(
+                            raw,
+                            fallback_ts=_local_from_ms(gen_ms) or _local_now(),
+                        )
                     except Exception as exc:
                         parse_err = f"{type(exc).__name__}: {exc}"
                 if parse_err or parsed is None:
@@ -1815,10 +2173,22 @@ class AliyunCollector:
                     except Exception:
                         conn.rollback()
                     continue
+                records = parsed.get("records") or []
+                if not records and parsed.get("control"):
+                    control_frames += 1
+                    row = self._build_audit_row(
+                        mid, trace_id, dn, product_key, topic, gen_ms,
+                        raw_b64, raw_hex, "control", "", parsed,
+                        0, 0, fetched_at)
+                    try:
+                        self._insert_audit(conn, row)
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                    continue
                 board_no = parsed["board_no"]
                 full = parsed["board_full"]
                 code = int(parsed["board_type"])
-                records = parsed["records"]
                 per_board = {
                     board_no: [
                         {"ts": r["ts"], "fields": r["fields"], "note": f"阿里云消息 {mid}"}
@@ -1848,14 +2218,16 @@ class AliyunCollector:
                         pass
                     raise
             note_parts.append(f"拉取 {fetched}，新增消息 {new_ids}，样本新增 {samples_new}，"
-                              f"跳过重复 {skipped_dup}，解析错误 {parse_errors}")
+                              f"跳过重复 {skipped_dup}，解析错误 {parse_errors}"
+                              + (f"，控制帧 {control_frames}" if control_frames else ""))
             self._update_device_fields(
                 dev_key, last_pull=_local_now(), last_success=_local_now(),
                 last_fetched=fetched, last_added=samples_new, last_error="",
                 last_note="；".join(note_parts))
             self.add_event(f"{device}: {'；'.join(note_parts)}")
             return {"fetched": fetched, "new_messages": new_ids, "samples_new": samples_new,
-                    "skipped_dup": skipped_dup, "parse_errors": parse_errors}
+                    "skipped_dup": skipped_dup, "parse_errors": parse_errors,
+                    "control_frames": control_frames}
         except LoginRequired as exc:
             error_text = str(exc)
             self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)

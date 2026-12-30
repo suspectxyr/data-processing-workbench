@@ -29,10 +29,12 @@ data-processing-workbench/
 - **④ 阿里云采集（v1.47 新增）**：
   - 在软件内输入阿里云 RAM 用户或主账号的账号密码，通过后台无界面的专用 Chrome 完成登录（不打开浏览器窗口），**不保存密码或令牌**；
   - 若账号登录后要求手机短信验证，弹窗内会显示「验证码」输入框与「发送验证码」按钮；输入手机收到的 6 位验证码并点「提交验证码」完成登录（v2.2）；
+  - 登录成功后把阿里云 Cookie（包括关闭 Chrome 会丢弃的会话 Cookie）用当前 Windows 用户的 DPAPI 加密保存在专用配置目录的 `aliyun_session.dat` 中；关闭工作台再打开会自动恢复登录态，通常无需重复输入账号密码（v2.3）；
   - 从日志服务按「实例 ID + 产品 ProductKey + 设备名 + 时间范围」拉取 `设备到云消息`；
   - 先拉取全部设备在回溯时间窗口内的日志列表，再逐条拉取消息详情并保存完整 **原始 Hex / Base64 JSON 存档**；
   - 指定设备清单、每台设备独立拉取周期与回溯窗口、全局并发数/限速、可开关自动启动定时采集；
   - 原始报文按 `e22_proto` 解析，按主板类型写入独立的「阿里云采集」项目数据库（`sample_XX` 表），与手动串口采集数据分开管理；
+  - DeviceName 保留大小写（阿里云日志接口区分大小写，例如 `PD01000000000002`）；支持 PD01 带 3 字节通讯模块前缀的 0x31/0xE1 帧、`DATASTART/DATAEND` 控制帧和加速度网关批量帧（v2.3）；
   - 支持 `MessageId` 去重、失败留档、手动立即拉取、定时调度。
 - **设置**：事件日志移至「⚙ 设置 → 事件日志」；AI 接口、主页快捷按钮、命令间隔、功能测试节奏、程序更新等均可配置。
 - **升级**：右上角「升级」支持本地安装包或 GitHub Release，只替换程序文件，数据库/数据/日志/配置原地保留。
@@ -40,9 +42,9 @@ data-processing-workbench/
 ## 阿里云采集使用
 
 1. 先安装 Google Chrome；进入「④ 阿里云采集」，填写实例 ID、区域、产品 ProductKey、Chrome 路径、专用配置目录。
-2. 点「账号密码登录」，在弹窗中选择 RAM 用户或主账号，输入账号密码；软件在后台无界面登录，不会打开浏览器（登录态只保存在专用配置目录中，密码不落盘）。若账号登录后要求手机短信验证，弹窗会进入验证码阶段：点「发送验证码」，输入手机收到的 6 位验证码后点「提交验证码」。扫码、虚拟 MFA 或图形验证码暂不支持。
+2. 点「账号密码登录」，在弹窗中选择 RAM 用户或主账号，输入账号密码；软件在后台无界面登录，不会打开浏览器（密码不落盘）。若账号登录后要求手机短信验证，弹窗会进入验证码阶段：点「发送验证码」，输入手机收到的 6 位验证码后点「提交验证码」。扫码、虚拟 MFA 或图形验证码暂不支持。登录成功后登录态会加密保存，之后关闭工作台再打开会自动恢复；如果打开「④ 阿里云采集」页时已保存登录态，软件会自动恢复并显示“已自动恢复上次登录”，无需重新输入账号密码。
 3. 登录成功后点「检测登录」，再点「保存配置」。
-4. 「添加设备」填写设备名（如 `04000000000341`）、产品 ProductKey、启用状态、拉取周期（秒）、回溯窗口（分钟）等。
+4. 「添加设备」填写设备名（如 `04000000000341` 或大写字母开头的 `PD01000000000002`，请保持与阿里云控制台一致的大小写）、产品 ProductKey、启用状态、拉取周期（秒）、回溯窗口（分钟）等。
 5. 点「立即拉取选中/全部」做一次测试；或点「启动定时采集」定期拉取；勾选「打开本页时自动启动定时采集」可在切到该页时自动开始。
 6. 数据落入独立的「阿里云采集」项目：原始报文在 `阿里云采集/数据/阿里云原始/<MessageId>.json`，解析后的样本在 `阿里云采集/数据库/振弦库.db` 的对应类型表。
 
@@ -53,7 +55,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.2.exe
+DataProcessingWorkbench_Setup_v2.3.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -111,7 +113,7 @@ python tests\smoke_v21.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app220 --workpath build_ws220 --specpath build_ws220 ^
+  --distpath dist_app230 --workpath build_ws230 --specpath build_ws230 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -119,12 +121,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app220\数据处理工作台\数据处理工作台.exe","dist_app220\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app230\数据处理工作台\数据处理工作台.exe","dist_app230\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.2" --distpath dist_setup220 ^
+  --name "数据处理工作台_安装程序_v2.3" --distpath dist_setup230 ^
   packaging\安装器.py
 ```
 
@@ -136,10 +138,12 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 - 仓库不包含真实采集数据、数据库、API Key、Cookie 或设备配置。
 - 运行时数据默认在程序/仓库根目录的 `数据/`、`数据库/`、`项目/`、`配置/`、`事件日志/`、`输出/`，均已加入 `.gitignore`。
-- 阿里云登录态只保存在专用 Chrome 用户目录；软件不保存密码或令牌，登录密码只用于当次后台登录。
+- 阿里云登录态保存在专用 Chrome 用户目录中；登录成功后另用当前 Windows 用户的 DPAPI 加密保存 `aliyun_session.dat`（仅含阿里云相关 Cookie，不含账号、密码或短信验证码），用于恢复关闭 Chrome 后丢失的会话 Cookie。软件不保存密码或令牌，登录密码只用于当次后台登录。
+- 清除阿里云登录态：关闭工作台，删除 `%LOCALAPPDATA%\DataProcessingWorkbench\aliyun_browser\aliyun_session.dat`；如需彻底退出，请同时删除整个 `aliyun_browser` 配置目录（会清除该专用 Chrome 中所有登录 Cookie）。
 
 ## 更新记录
 
+- **v2.3（2026-12-30）**：阿里云登录态跨重启保留——登录成功后用当前 Windows 用户的 DPAPI 加密保存阿里云 Cookie（含会话 Cookie）到专用配置目录的 `aliyun_session.dat`，关闭工作台再次打开自动恢复；进入「④ 阿里云采集」页时若已有保存的登录态会自动检测并恢复，未登录才需要重新输入账号密码；不保存账号、密码或短信验证码。另修复 DeviceName 被强制转小写导致 `PD01000000000002` 等大写设备拉取为 0 的问题；支持 PD01 报文（3 字节通讯模块前缀、0x31/0xE1 数据命令、加速度网关批量帧、DATASTART/DATAEND 控制帧）。新增真实 Chrome 重启冒烟 `tests/smoke_阿里云登录持久化.py` 与解析/持久化自测。
 - **v2.2（2026-12-29）**：阿里云采集登录支持手机短信验证码——登录后如需短信验证，弹窗内提供「发送验证码」与 6 位验证码输入框，点击「提交验证码」完成登录；密码/验证码仅本次内存使用、不保存；后台无界面 Chrome 完成短信发送与验证；补充 `test_阿里云采集.py` 与 `smoke_阿里云采集.py` 回归测试。
 - **v2.1（2026-12-29）**：实时监测收到新数据时自动切换到对应设备图表；开始采集前必须选择保存项目（当前/已有/临时项目），禁止写入「阿里云采集」项目；数据库支持多选采集板跨项目转移（含读数、板信息与应答，原始文件不动）；阿里云采集改为软件内输入账号密码、后台无界面 Chrome 登录，不再打开浏览器窗口；补充 `test_跨项目转移.py` 与 `smoke_v21.py`。
 - **v2.0（2026-12-28）**：修复实时监测曲线越轴显示：固定显示窗口外的旧数据不再绘制到坐标轴外，也不再参与 Y 轴自动量程和悬停计算；应力/温度曲线与通用传感器曲线统一按时间升序和窗口边界裁剪；新增 `test_曲线窗口裁剪.py` 回归测试。

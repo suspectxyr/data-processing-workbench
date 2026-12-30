@@ -4,6 +4,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -20,6 +21,7 @@ import eventlog
 import 数据处理工作台 as work
 
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="vw147gui_")).resolve()
+os.environ["LOCALAPPDATA"] = str(tmp / "localappdata")
 work.APP_DIR = tmp
 work.PROJECT_DIR = tmp
 work.PROJECT_NAME = "默认项目"
@@ -35,6 +37,10 @@ def _walk_all(w):
         yield ch
         yield from _walk_all(ch)
 
+orig_has_saved = work.cloud.AliyunCollector.has_saved_session
+orig_check_login = work.cloud.AliyunCollector.check_login
+work.cloud.AliyunCollector.has_saved_session = lambda self: True
+work.cloud.AliyunCollector.check_login = lambda self: True
 app = work.App()
 app.update()
 try:
@@ -45,6 +51,14 @@ try:
     app.select_tab(3)
     app.update()
     tab = app.tab_cloud
+    deadline = time.time() + 3.0
+    while (time.time() < deadline
+           and tab.var_login_status.get() != "已自动恢复上次登录，无需重新输入账号密码"):
+        app.update()
+        time.sleep(0.02)
+    app.update()
+    assert tab.var_login_status.get() == "已自动恢复上次登录，无需重新输入账号密码", \
+        tab.var_login_status.get()
     assert app.nb.index(app.nb.select()) == 3
     assert hasattr(tab, "tree") and hasattr(tab, "log_text")
     assert hasattr(tab, "_on_save") and hasattr(tab, "_on_trigger_all")
@@ -106,7 +120,6 @@ try:
     assert getattr(tab, "_login_dialog", None) is None, "取消后应关闭并清理对话框引用"
 
     # v2.1：后台登录成功回调（假 gateway，不访问网络）
-    import time
     orig_login = tab.aliyun.login
     seen_login = []
     def _fake_login(username, password, account_type="ram"):
@@ -213,7 +226,10 @@ try:
     print("projects:", [p.get("name") for p in app.project_store.projects])
     print("SMOKE v21 login dialog OK")
     print("SMOKE v22 sms login dialog OK")
+    print("SMOKE v23 login persistence OK")
 finally:
+    work.cloud.AliyunCollector.has_saved_session = orig_has_saved
+    work.cloud.AliyunCollector.check_login = orig_check_login
     try:
         app._on_close()
     except Exception:
