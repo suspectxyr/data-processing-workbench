@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.3 · 2026-12-30"
+APP_VERSION = "v2.4 · 2026-12-30"
 
 import pandas as pd  # noqa: E402
 
@@ -393,8 +393,6 @@ class App(tk.Tk):
             idx = self.nb.index(self.nb.select())
             if idx != 2:
                 self.nb.select(2)
-            else:
-                self.tab_db.refresh()
         except Exception:
             pass
         self._sync_project_list(select_iid=f"kind:{pid}:{code}")
@@ -3667,6 +3665,8 @@ class DatabaseTab(ttk.Frame):
         self.var_stat.set(
             f"项目「{PROJECT_NAME}」　{st['boards']} 块板 / {st['rows']:,} 条　"
             f"{first} → {last}{scope}")
+        # 程序选中当前板时不再触发一次 preview()，否则同一页会重复查询/刷新。
+        self._skip_preview_for = (sel_iid,)
         self.tree.selection_set(sel_iid)
         self.tree.focus(sel_iid)
         self.page = 1
@@ -3955,6 +3955,10 @@ class DatabaseTab(ttk.Frame):
         """左侧换板时：时间框重新按这块板的实际范围预填，回到第 1 页。"""
         if not self._type_selected():
             return
+        if getattr(self, "_skip_preview_for", None) == tuple(self.tree.selection()):
+            self._skip_preview_for = None
+            return
+        self._skip_preview_for = None
         self.page = 1
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.sync_range()

@@ -26,6 +26,7 @@ data-processing-workbench/
   - 同一时间戳多组读数按 `seq` 全量保留；
   - 项目左侧树使用 `+`/`-` 展开/收起，展开后按板类型分组，点击板类型查看该项目下对应主板与样本；项目支持新建、重命名、切换；
   - 支持筛选、分页、导出、合并、数据包导入导出；可多选采集板并「转移到其他项目」（读数、板信息、应答一并迁移，原始 .txt/.csv 文件不动，目标存在同板号时拒绝）；旧 `sample` 表打开数据库时自动迁移并保留数据。
+  - 大数据库性能（v2.4）：分页查询下推到 SQLite（`ORDER BY` + `LIMIT/OFFSET`），不再把整张样本表读入内存再切页；记录总数、类型统计与时间范围优先读取主板摘要；跨类型/全部类型分页按每表 top-N 合并；打开项目或选中板类型时不再触发重复查询，几十万条读数的项目也能快速打开数据库页。
 - **④ 阿里云采集（v1.47 新增）**：
   - 在软件内输入阿里云 RAM 用户或主账号的账号密码，通过后台无界面的专用 Chrome 完成登录（不打开浏览器窗口），**不保存密码或令牌**；
   - 若账号登录后要求手机短信验证，弹窗内会显示「验证码」输入框与「发送验证码」按钮；输入手机收到的 6 位验证码并点「提交验证码」完成登录（v2.2）；
@@ -55,7 +56,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.3.exe
+DataProcessingWorkbench_Setup_v2.4.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -114,7 +115,7 @@ python tests\smoke_v21.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app230 --workpath build_ws230 --specpath build_ws230 ^
+  --distpath dist_app240 --workpath build_ws240 --specpath build_ws240 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -122,12 +123,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app230\数据处理工作台\数据处理工作台.exe","dist_app230\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app240\数据处理工作台\数据处理工作台.exe","dist_app240\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.3" --distpath dist_setup230 ^
+  --name "数据处理工作台_安装程序_v2.4" --distpath dist_setup240 ^
   packaging\安装器.py
 ```
 
@@ -144,6 +145,7 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 ## 更新记录
 
+- **v2.4（2026-12-30）**：修复数据库页打开大数据量项目时卡死/无响应——分页查询改为 SQLite 侧排序与 LIMIT/OFFSET，SQLite 不再把整张样本表加载进 pandas 后再切 100 行；`count_samples`（无筛选时）、`span`、`stats(type)` 改读 board 摘要，避免每次刷新扫描几十万行；跨类型分页每表取 top-N 后合并，筛选计数与分页结果保持一致；打开项目后不再重复刷新/预览。实测含 504,666 条加速度样本的副本项目，数据库页打开耗时由约 33 秒降至 0.5 秒；补充分页/摘要/筛选一致性回归测试（`test_分类型数据库.py` 52 项通过）。
 - **v2.3（2026-12-30）**：阿里云登录态跨重启保留——登录成功后用当前 Windows 用户的 DPAPI 加密保存阿里云 Cookie（含会话 Cookie）到专用配置目录的 `aliyun_session.dat`，关闭工作台再次打开自动恢复；进入「④ 阿里云采集」页时若已有保存的登录态会自动检测并恢复，未登录才需要重新输入账号密码；不保存账号、密码或短信验证码。另修复 DeviceName 被强制转小写导致 `PD01000000000002` 等大写设备拉取为 0 的问题；支持 PD01 报文（3 字节通讯模块前缀、0x31/0xE1 数据命令、加速度网关批量帧、DATASTART/DATAEND 控制帧）；优化大批量日志入库：仅查询本批时间戳的已有序号，并把板统计重算延后到整轮拉取结束统一执行。新增真实 Chrome 重启冒烟 `tests/smoke_阿里云登录持久化.py` 与解析/持久化自测。
 - **v2.2（2026-12-29）**：阿里云采集登录支持手机短信验证码——登录后如需短信验证，弹窗内提供「发送验证码」与 6 位验证码输入框，点击「提交验证码」完成登录；密码/验证码仅本次内存使用、不保存；后台无界面 Chrome 完成短信发送与验证；补充 `test_阿里云采集.py` 与 `smoke_阿里云采集.py` 回归测试。
 - **v2.1（2026-12-29）**：实时监测收到新数据时自动切换到对应设备图表；开始采集前必须选择保存项目（当前/已有/临时项目），禁止写入「阿里云采集」项目；数据库支持多选采集板跨项目转移（含读数、板信息与应答，原始文件不动）；阿里云采集改为软件内输入账号密码、后台无界面 Chrome 登录，不再打开浏览器窗口；补充 `test_跨项目转移.py` 与 `smoke_v21.py`。

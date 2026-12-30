@@ -238,5 +238,97 @@ check("selective recompute restores exact stats",
 pc.close()
 conn.close()
 
+# 10) 大库性能修复：分页下推、跨类型分页、摘要统计与筛选计数一致性
+pg = db.connect(tmp / "paging.db")
+pg_a = "050000000000A1"
+pg_b = "050000000000B2"
+pg_c = "040000000000C3"
+db.upsert_records(
+    pg,
+    {pg_a: [{"ts": f"2026-12-29 10:00:{i:02d}.000",
+              "fields": {"X": float(i), "Y": 0.5, "Z": -0.5}}
+             for i in range(6)]},
+    src="p", fulls={pg_a: pg_a}, kinds={pg_a: 5}, keep_duplicates=True)
+db.upsert_records(
+    pg,
+    {pg_b: [{"ts": f"2026-12-29 10:00:{i:02d}.000",
+              "fields": {"X": float(i) + 10, "Y": 1.5, "Z": -1.5}}
+             for i in (0, 2, 4)]},
+    src="p", fulls={pg_b: pg_b}, kinds={pg_b: 5}, keep_duplicates=True)
+db.upsert_records(
+    pg,
+    {pg_c: [{"ts": f"2026-12-29 10:00:{i:02d}.000",
+              "fields": {"频率CH1": 1000.0 + i, "温度CH1(℃)": 20.0 + i}}
+             for i in range(3)]},
+    src="p", fulls={pg_c: pg_c}, kinds={pg_c: 4}, keep_duplicates=True)
+
+full_all = db.query(pg)
+full_05 = db.query(pg, type_code=5)
+full_04 = db.query(pg, type_code=4)
+check("paged query total counts", len(full_all) == 12 and len(full_05) == 9
+      and len(full_04) == 3, (len(full_all), len(full_05), len(full_04)))
+check("summary count shortcut matches rows",
+      db.count_samples(pg) == 12 and db.count_samples(pg, type_code=5) == 9
+      and db.count_samples(pg, type_code=4) == 3
+      and db.count_samples(pg, board=pg_a) == 6,
+      (db.count_samples(pg), db.count_samples(pg, type_code=5),
+       db.count_samples(pg, type_code=4), db.count_samples(pg, board=pg_a)))
+
+def _rows(df, cols):
+    return list(df[cols].itertuples(index=False, name=None))
+
+page5 = db.query(pg, type_code=5, limit=4, offset=2)
+exp5 = full_05.iloc[2:6].reset_index(drop=True)
+check("single-code SQL page matches full slice",
+      _rows(page5, ["主板号", "时间", "X", "Y", "Z"])
+      == _rows(exp5, ["主板号", "时间", "X", "Y", "Z"]), _rows(page5, ["主板号", "时间"]))
+page_all = db.query(pg, limit=5, offset=4)
+exp_all = full_all.iloc[4:9].reset_index(drop=True)
+check("multi-type top-K page matches full slice",
+      _rows(page_all, ["主板号", "时间"]) == _rows(exp_all, ["主板号", "时间"]),
+      (_rows(page_all, ["主板号", "时间"]), _rows(exp_all, ["主板号", "时间"])))
+
+qp_df, qp_total = db.query_page(pg, None, 2, 5, type_code=5)
+qp_exp = full_05.iloc[5:10].reset_index(drop=True)
+check("query_page offset and total", qp_total == 9
+      and _rows(qp_df, ["主板号", "时间", "X"]) == _rows(qp_exp, ["主板号", "时间", "X"]),
+      (qp_total, _rows(qp_df, ["主板号", "时间"])))
+
+board_page = db.query(pg, board=pg_a, type_code=5, limit=2, offset=1)
+board_exp = full_05[full_05["主板号"] == pg_a].iloc[1:3].reset_index(drop=True)
+check("board-filtered SQL page", _rows(board_page, ["主板号", "时间", "X"])
+      == _rows(board_exp, ["主板号", "时间", "X"]))
+
+t0 = "2026-12-29 10:00:01.000"
+t1 = "2026-12-29 10:00:03.000"
+filtered = db.query(pg, t0=t0, t1=t1, type_code=5)
+check("filtered count and rows consistent",
+      db.count_samples(pg, t0=t0, t1=t1, type_code=5) == len(filtered) == 4
+      and _rows(db.query(pg, t0=t0, t1=t1, type_code=5, limit=2, offset=1), ["时间", "X"])
+      == _rows(filtered.iloc[1:3].reset_index(drop=True), ["时间", "X"]),
+      (len(filtered), db.count_samples(pg, t0=t0, t1=t1, type_code=5)))
+cond_df = db.query(pg, ch="X", vmin=2, vmax=4, type_code=5)
+check("channel filter count and rows consistent",
+      db.count_samples(pg, ch="X", vmin=2, vmax=4, type_code=5) == len(cond_df) > 0
+      and db.query(pg, ch="X", vmin=2, vmax=4, type_code=5, limit=2, offset=1)
+      .reset_index(drop=True).equals(cond_df.iloc[1:3].reset_index(drop=True)),
+      len(cond_df))
+
+sp5 = db.span(pg, type_code=5)
+sp_all = db.span(pg)
+st5 = db.stats(pg, 5)
+st4 = db.stats(pg, 4)
+st_all = db.stats(pg)
+check("span reads maintained summaries",
+      sp5 == ("2026-12-29 10:00:00.000", "2026-12-29 10:00:05.000")
+      and sp_all == ("2026-12-29 10:00:00.000", "2026-12-29 10:00:05.000"), (sp5, sp_all))
+check("stats(type) uses board summaries",
+      st5["boards"] == 2 and st5["rows"] == 9 and st5["first"] == sp5[0] and st5["last"] == sp5[1]
+      and st4["boards"] == 1 and st4["rows"] == 3, (st5, st4))
+check("stats(all) matches samples",
+      st_all["boards"] == 3 and st_all["rows"] == 12 and st_all["first"] == sp_all[0]
+      and st_all["last"] == sp_all[1], st_all)
+pg.close()
+
 print(f"\nCHECKED={CHECKED}  FAIL={FAIL}")
 sys.exit(0 if FAIL == 0 else 1)

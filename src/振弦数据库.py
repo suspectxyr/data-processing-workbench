@@ -1417,7 +1417,10 @@ def _where(board: str | None, t0: str | None, t1: str | None,
         sql += f" AND {alias}.board_no = ?"
         args.append(board)
     if type_code is not None:
-        sql += f" AND {_board_kind_expr(alias)} = ?"
+        # 先让 board 表的小结果集按类型筛出 id，再走样本表的 board_id 索引；
+        # 直接 JOIN 后对每条样本计算类型表达式，在 50 万行表上会退化成全表扫描。
+        sql += (f" AND {alias}.id IN "
+                f"(SELECT id FROM board WHERE {_board_kind_expr('board')} = ?)")
         args.append(int(type_code))
     if t0:
         sql += f" AND s.ts >= ?"
@@ -1466,6 +1469,10 @@ def query(conn: sqlite3.Connection, board: str | None = None,
           type_code: int | None = None) -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
     codes = _codes_for_query(conn, board, type_code)
+    single_code = len(codes) == 1
+    start = max(0, int(offset or 0))
+    page_limit = int(limit) if limit else 0
+    pushed_full_page = bool(single_code and page_limit)
     for code in codes:
         s = type_schema(code)
         if not _schema_table_exists(conn, s.table):
@@ -1476,8 +1483,18 @@ def query(conn: sqlite3.Connection, board: str | None = None,
                          + ['s.note AS "备注"', 's.src AS "来源"', 's.seq AS "__seq"'])
         sql = (f"SELECT {cols} FROM {s.table} s JOIN board b ON b.id = s.board_id "
                f"WHERE 1=1 AND {_board_kind_expr('b')} = ?" + where)
-        sql += " ORDER BY b.board_no, s.ts, s.seq"
+        # 最终展示顺序与 pandas 排序一致；把 LIMIT/OFFSET 下推到 SQLite，
+        # 避免每翻一页就把整张样本表读进内存再切 100 行。
+        sql += " ORDER BY s.ts, s.seq, b.board_no"
         a = [int(code)] + list(args)
+        if page_limit:
+            if single_code:
+                sql += " LIMIT ? OFFSET ?"
+                a += [page_limit, start]
+            else:
+                # 跨类型合并时，全局前 N 行必然在每张表的各自前 N 行内。
+                sql += " LIMIT ?"
+                a += [page_limit + start]
         try:
             df = pd.read_sql_query(sql, conn, params=a)
         except Exception:
@@ -1495,11 +1512,12 @@ def query(conn: sqlite3.Connection, board: str | None = None,
     tail = [c for c in ("备注", "来源") if c in df.columns]
     mid = [c for c in df.columns if c not in base + tail]
     df = df[base + mid + tail].reset_index(drop=True)
-    if limit:
-        start = int(offset or 0)
-        return df.iloc[start:start + int(limit)].reset_index(drop=True)
+    if page_limit:
+        if pushed_full_page:
+            return df.reset_index(drop=True)
+        return df.iloc[start:start + page_limit].reset_index(drop=True)
     if offset:
-        return df.iloc[int(offset):].reset_index(drop=True)
+        return df.iloc[start:].reset_index(drop=True)
     return df
 
 
@@ -1509,6 +1527,21 @@ def count_samples(conn: sqlite3.Connection, board: str | None = None,
                   vmax: float | None = None,
                   conds: list[dict] | None = None,
                   type_code: int | None = None) -> int:
+    # 没有任何时间/通道/数值筛选时，直接汇总 board.n_rows 摘要，
+    # 不必为翻页再扫一遍 50 万行样本表（摘要由 connect/写入/合并/转移维护）。
+    if not (t0 or t1 or ch or vmin is not None or vmax is not None or conds):
+        clauses: list[str] = []
+        args: list = []
+        if board:
+            clauses.append("board_no = ?")
+            args.append(board)
+        if type_code is not None:
+            clauses.append(f"{_board_kind_expr('board')} = ?")
+            args.append(int(type_code))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        row = conn.execute(
+            f"SELECT COALESCE(SUM(n_rows), 0) FROM board{where}", args).fetchone()
+        return int(row[0] or 0)
     total = 0
     for code in _codes_for_query(conn, board, type_code):
         s = type_schema(code)
@@ -1536,6 +1569,23 @@ def query_page(conn: sqlite3.Connection, board: str | None, page: int, size: int
 
 def span(conn: sqlite3.Connection, board: str | None = None,
          type_code: int | None = None) -> tuple[str, str]:
+    # board 表由增量写入/合并/转移/删除维护首末时间；优先 O(1) 读取摘要，
+    # 避免每次刷新都 JOIN 样本表做 MIN/MAX 全表聚合。
+    clauses: list[str] = []
+    args: list = []
+    if board:
+        clauses.append("board_no = ?")
+        args.append(board)
+    if type_code is not None:
+        clauses.append(f"{_board_kind_expr('board')} = ?")
+        args.append(int(type_code))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    row = conn.execute(
+        f"SELECT MIN(first_ts) AS a, MAX(last_ts) AS z FROM board{where}",
+        args).fetchone()
+    if row and row["a"] is not None and row["z"] is not None:
+        return str(row["a"]), str(row["z"])
+    # 旧库/摘要为空时退回样本表扫描，保持与旧版本一致。
     lo = hi = None
     for code in _codes_for_query(conn, board, type_code):
         s = type_schema(code)
@@ -1596,9 +1646,17 @@ def stats(conn: sqlite3.Connection, type_code: int | None = None) -> dict:
             if row[2] and (hi is None or row[2] > hi):
                 hi = row[2]
         return {"boards": n_board, "rows": n_row, "first": lo, "last": hi}
-    n_board = conn.execute(f"SELECT COUNT(*) FROM board WHERE {expr} = ?", (int(type_code),)).fetchone()[0]
-    n_row = count_samples(conn, type_code=type_code)
-    lo, hi = span(conn, type_code=type_code)
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n, COALESCE(SUM(n_rows), 0) AS r, "
+        f"MIN(first_ts) AS a, MAX(last_ts) AS z FROM board WHERE {expr} = ?",
+        (int(type_code),)).fetchone()
+    n_board = int(row["n"] or 0)
+    n_row = int(row["r"] or 0)
+    lo, hi = row["a"], row["z"]
+    if n_board and n_row == 0:
+        # 兼容未维护摘要的旧连接：只有摘要看起来为空时才回退扫描。
+        n_row = count_samples(conn, type_code=type_code)
+        lo, hi = span(conn, type_code=type_code)
     return {"boards": n_board, "rows": n_row, "first": lo or None, "last": hi or None}
 
 
