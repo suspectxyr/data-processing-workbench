@@ -2093,6 +2093,7 @@ class AliyunCollector:
         error_text = ""
         note_parts: list[str] = []
         conn = None
+        touched_boards: set[str] = set()
         try:
             conn = db.connect(str(db_path))
             _ensure_cloud_table(conn)
@@ -2204,7 +2205,9 @@ class AliyunCollector:
                     res = db.upsert_records(
                         conn, per_board, src=RAW_SOURCE,
                         fulls={board_no: full}, modules={board_no: full[:6]},
-                        kinds={board_no: code}, keep_duplicates=True, commit=False)
+                        kinds={board_no: code}, keep_duplicates=True, commit=False,
+                        refresh_stats=False)
+                    touched_boards.add(board_no)
                     inserted = int(res.get("new") or 0)
                     samples_new += inserted
                     row = self._build_audit_row(
@@ -2243,6 +2246,20 @@ class AliyunCollector:
             raise
         finally:
             if conn is not None:
+                if touched_boards:
+                    try:
+                        marks = ",".join("?" * len(touched_boards))
+                        ids = [int(r[0]) for r in conn.execute(
+                            f"SELECT id FROM board WHERE board_no IN ({marks})",
+                            list(touched_boards)).fetchall()]
+                        if ids:
+                            db._recompute_board_stats(conn, ids)
+                            conn.commit()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
                 try:
                     conn.close()
                 except Exception:

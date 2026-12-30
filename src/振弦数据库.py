@@ -442,17 +442,41 @@ def _migrate_legacy(conn: sqlite3.Connection) -> int:
 
 def _recompute_board_stats(conn: sqlite3.Connection, board_ids: list[int] | None = None) -> None:
     totals: dict[int, list] = {}
-    for s in _schema_tables(conn):
-        sql = f"SELECT board_id, COUNT(*) AS n, MIN(ts) AS a, MAX(ts) AS z FROM {s.table} GROUP BY board_id"
-        for r in conn.execute(sql).fetchall():
-            bid = int(r["board_id"])
-            t = totals.setdefault(bid, [0, None, None])
-            t[0] += int(r["n"])
-            if r["a"] and (t[1] is None or r["a"] < t[1]):
-                t[1] = r["a"]
-            if r["z"] and (t[2] is None or r["z"] > t[2]):
-                t[2] = r["z"]
-    ids = board_ids if board_ids is not None else [int(r[0]) for r in conn.execute("SELECT id FROM board").fetchall()]
+    wanted = ([int(x) for x in dict.fromkeys(board_ids)]
+              if board_ids is not None else None)
+    if wanted is not None and not wanted:
+        return
+    tables = _schema_tables(conn)
+    if wanted is None:
+        for s in tables:
+            sql = (f"SELECT board_id, COUNT(*) AS n, MIN(ts) AS a, MAX(ts) AS z "
+                   f"FROM {s.table} GROUP BY board_id")
+            for r in conn.execute(sql).fetchall():
+                bid = int(r["board_id"])
+                t = totals.setdefault(bid, [0, None, None])
+                t[0] += int(r["n"])
+                if r["a"] and (t[1] is None or r["a"] < t[1]):
+                    t[1] = r["a"]
+                if r["z"] and (t[2] is None or r["z"] > t[2]):
+                    t[2] = r["z"]
+    else:
+        # 单板增量写入时只统计涉及的板，避免每批都扫描全部类型表。
+        for start in range(0, len(wanted), 400):
+            chunk = wanted[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            for s in tables:
+                sql = (f"SELECT board_id, COUNT(*) AS n, MIN(ts) AS a, MAX(ts) AS z "
+                       f"FROM {s.table} WHERE board_id IN ({marks}) GROUP BY board_id")
+                for r in conn.execute(sql, chunk).fetchall():
+                    bid = int(r["board_id"])
+                    t = totals.setdefault(bid, [0, None, None])
+                    t[0] += int(r["n"])
+                    if r["a"] and (t[1] is None or r["a"] < t[1]):
+                        t[1] = r["a"]
+                    if r["z"] and (t[2] is None or r["z"] > t[2]):
+                        t[2] = r["z"]
+    ids = (wanted if wanted is not None
+           else [int(r[0]) for r in conn.execute("SELECT id FROM board").fetchall()])
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for bid in ids:
         n, a, z = totals.get(bid, [0, None, None])
@@ -570,7 +594,8 @@ def upsert_records(conn: sqlite3.Connection,
                    modules: dict[str, str] | None = None,
                    kinds: dict[str, int] | None = None,
                    keep_duplicates: bool = False,
-                   commit: bool = True) -> dict:
+                   commit: bool = True,
+                   refresh_stats: bool = True) -> dict:
     """按传感器类型分表写入记录。
 
     per_board: {板号: [{"ts": 时间, "fields": {物理列名或中文标签: 值},
@@ -596,9 +621,6 @@ def upsert_records(conn: sqlite3.Connection,
             table = schema.table
             # existing seq
             next_seq: dict[str, int] = {}
-            if keep_duplicates:
-                for r in conn.execute(f"SELECT ts, MAX(seq) AS m FROM {table} WHERE board_id=? GROUP BY ts", (bid,)).fetchall():
-                    next_seq[r["ts"]] = int(r["m"] if r["m"] is not None else -1) + 1
             reserved: dict[str, set[int]] = {}
             prepared: list[tuple[str, int | None, dict, str]] = []
             for rec in recs:
@@ -635,6 +657,18 @@ def upsert_records(conn: sqlite3.Connection,
                 if explicit is not None:
                     reserved.setdefault(ts, set()).add(explicit)
                 prepared.append((ts, explicit, clean, note))
+            if keep_duplicates and prepared:
+                # 只查询本批出现的 ts，不能每条消息都 GROUP BY 整张表。
+                wanted_ts = sorted({p[0] for p in prepared})
+                for start in range(0, len(wanted_ts), 400):
+                    chunk = wanted_ts[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    for r in conn.execute(
+                        f"SELECT ts, MAX(seq) AS m FROM {table} "
+                        f"WHERE board_id=? AND ts IN ({marks}) GROUP BY ts",
+                        [bid, *chunk],
+                    ).fetchall():
+                        next_seq[r["ts"]] = int(r["m"] if r["m"] is not None else -1) + 1
             cols = ["board_id", "ts", "seq"] + [f.key for f in schema.fields] + ["note", "src"]
             rows = []
             for ts, explicit, clean, note in prepared:
@@ -655,7 +689,8 @@ def upsert_records(conn: sqlite3.Connection,
             conn.executemany(f"INSERT OR IGNORE INTO {table}({','.join(cols)}) VALUES ({ph})", rows)
             new += conn.total_changes - before
             total += len(rows)
-            _recompute_board_stats(conn, [bid])
+            if refresh_stats:
+                _recompute_board_stats(conn, [bid])
         conn.execute("RELEASE upsert_records")
         if commit:
             conn.commit()

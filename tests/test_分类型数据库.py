@@ -215,6 +215,27 @@ check("merge_boards same type", res["moved"] == 1 and len(qm) == 2
       and sorted(round(float(v), 2) for v in qm["激光(m)"]) == [1.1, 2.2],
       (res, list(qm["激光(m)"])))
 mc.close()
+
+# 9) 批量导入优化：refresh_stats=False 跳过逐条全表统计，收尾只重算涉及板
+pc = db.connect(tmp / "batch_stats.db")
+pboard = "050000000000AA"
+p_rec = {"ts": "2026-12-29 09:00:00.000", "fields": {"X": 1, "Y": 2, "Z": 3}}
+r1 = db.upsert_records(pc, {pboard: [p_rec]}, src="batch", fulls={pboard: pboard},
+                       kinds={pboard: 5}, keep_duplicates=True, refresh_stats=False)
+prow = pc.execute("SELECT id, n_rows FROM board WHERE board_full=?", (pboard,)).fetchone()
+r2 = db.upsert_records(pc, {pboard: [p_rec]}, src="batch", fulls={pboard: pboard},
+                       kinds={pboard: 5}, keep_duplicates=True, refresh_stats=False)
+pcount = pc.execute("SELECT COUNT(*), MIN(seq), MAX(seq) FROM sample_05 WHERE board_id=?",
+                    (prow["id"],)).fetchone()
+check("refresh_stats=False defers board stats",
+      r1["new"] == 1 and r2["new"] == 1 and int(prow["n_rows"]) == 0
+      and tuple(pcount) == (2, 0, 1), (r1, r2, tuple(prow), tuple(pcount)))
+db._recompute_board_stats(pc, [int(prow["id"])])
+prow2 = pc.execute("SELECT n_rows, first_ts, last_ts FROM board WHERE id=?", (prow["id"],)).fetchone()
+check("selective recompute restores exact stats",
+      int(prow2["n_rows"]) == 2 and prow2["first_ts"] == "2026-12-29 09:00:00.000"
+      and prow2["last_ts"] == "2026-12-29 09:00:00.000", tuple(prow2))
+pc.close()
 conn.close()
 
 print(f"\nCHECKED={CHECKED}  FAIL={FAIL}")
