@@ -104,6 +104,7 @@ python tests\smoke_项目树.py
 python tests\smoke_导出对话框.py
 python tests\smoke_日志导入.py
 python tests\smoke_阿里云采集.py
+python tests\smoke_阿里云登录持久化.py
 python tests\smoke_v21.py
 ```
 
