@@ -1591,11 +1591,14 @@ def _parse_cloud_layout(raw: bytes, prefix_len: int, allow_e1: bool,
         "module": module,
         "raw_hex": raw.hex().upper(),
     }
-    # 网关数据流开始/结束标记（DATASTART / DATAEND），不是传感器样本。
-    if body.startswith(b"DATA"):
+    # 网关数据流开始/结束标记（DATASTART / DATAEND），不是传感器样本；
+    # DATASTART 前可能带 16 字节流元数据，标记位于载荷末尾。
+    if body.startswith(b"DATA") or body.endswith(b"DATASTART"):
         marker = body.decode("ascii", "ignore").strip("\x00")
         if marker in ("DATASTART", "DATAEND"):
             return {**result, "records": [], "control": marker}
+        if body.endswith(b"DATASTART"):
+            return {**result, "records": [], "control": "DATASTART"}
 
     step = 8 + payload_len
     if body and len(body) % step == 0:
@@ -1623,11 +1626,11 @@ def _parse_cloud_layout(raw: bytes, prefix_len: int, allow_e1: bool,
             return {**result, "records": records}
 
     # PD01 加速度网关会把多组 9 字节加速度值批量上报：载荷为
-    # 02 + 2B 流内偏移 + N×9B 加速度，没有逐条设备时间；用消息接收时间作为
+    # 3B 流内偏移（24 位，随数据流递减/回绕）+ N×9B 加速度，没有逐条设备时间；用消息接收时间作为
     # 批次时间，同时间戳的多组读数由数据库按 seq 顺序完整保留。
     if (prefix_len == 3 and cmd == 0x31 and code == 0x05
-            and payload_len == 9 and body[:1] == b"\x02"
-            and len(body) >= 12 and (len(body) - 3) % 9 == 0):
+            and payload_len == 9 and len(body) >= 12
+            and (len(body) - 3) % 9 == 0):
         if not fallback_ts:
             raise CloudParseError("网关批量加速度帧缺少接收时间，无法确定采样时间")
         batch_records: list[dict] = []
@@ -1647,7 +1650,7 @@ def _parse_cloud_layout(raw: bytes, prefix_len: int, allow_e1: bool,
             **result,
             "records": batch_records,
             "gateway_batch": True,
-            "gateway_addr": int.from_bytes(body[1:3], "big"),
+            "gateway_addr": int.from_bytes(body[:3], "big"),
         }
     raise CloudParseError(
         f"报文内容与类型 0x{code:02X} 不匹配（命令 0x{cmd:02X}，载荷 {len(body)} 字节）"

@@ -384,7 +384,7 @@ def main():
     check("PD01 gateway accel batch parsed",
           p_batch.get("gateway_batch") is True and p_batch["board_full"] == "050000000000D6"
           and p_batch["module"] == "05D616" and len(p_batch["records"]) == 6
-          and p_batch.get("gateway_addr") == 0x9309
+          and p_batch.get("gateway_addr") == 0x029309
           and p_batch["records"][0]["ts"] == "2026-12-30 08:46:22.847"
           and first_acc.get("X") == 192702 and first_acc.get("Y") == -138087
           and first_acc.get("Z") == 95333,
@@ -401,6 +401,12 @@ def main():
     check("PD01 DATAEND control frame",
           p_end.get("control") == "DATAEND" and p_end["records"] == [],
           p_end.get("control"))
+    pd01_start = bytes.fromhex(
+        "0205D616050000000000D63102933F6000300882583408000500493E44415441535441525400246F0A03")
+    p_start = ac.parse_cloud_frame(pd01_start)
+    check("PD01 DATASTART with metadata",
+          p_start.get("control") == "DATASTART" and p_start["records"] == [],
+          p_start.get("control"))
 
     # 5.8) v2.3 登录态跨重启持久化：DPAPI 加密保存会话 Cookie、只补缺失 Cookie
     probe_profile = tmp / "persist_profile"
