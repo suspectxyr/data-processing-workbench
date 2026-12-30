@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.4 · 2026-12-30"
+APP_VERSION = "v2.5 · 2026-12-30"
 
 import pandas as pd  # noqa: E402
 
@@ -263,6 +263,7 @@ class App(tk.Tk):
         tree_wrap.columnconfigure(0, weight=1)
         self.project_tree.tag_configure("active", font=("Microsoft YaHei UI", 9, "bold"))
         self.project_tree.tag_configure("kind", foreground="#0B3F6B")
+        self.project_tree.tag_configure("archive", foreground="#8A8A8A")
         self.project_tree.bind("<Button-1>", self._project_tree_click)
         self.project_tree.bind("<Button-3>", self._project_tree_menu)
         # 兼容旧名字（部分脚本/冒烟仍引用），实际控件是 Treeview
@@ -300,8 +301,9 @@ class App(tk.Tk):
         for ch in self.project_tree.get_children(iid):
             self.project_tree.delete(ch)
         pid = rec["id"]
+        db_file = pm.project_db_path(self.project_store.path_of(rec))
         try:
-            conn = db.connect(pm.project_db_path(self.project_store.path_of(rec)))
+            conn = db.connect(db_file, recompute=False)
             try:
                 codes = db.type_list(conn)
                 rows = []
@@ -312,7 +314,11 @@ class App(tk.Tk):
                 conn.close()
         except Exception:
             rows = []
-        if not rows:
+        try:
+            archives = db.list_archives(db_file)
+        except Exception:
+            archives = []
+        if not rows and not archives:
             self.project_tree.insert(iid, "end", iid=f"empty:{pid}",
                                      text="   （暂无板数据）", tags=("empty",))
             return
@@ -320,6 +326,14 @@ class App(tk.Tk):
             label = self._type_node_text(code, db.type_schema(code).name, n)
             self.project_tree.insert(
                 iid, "end", iid=f"kind:{pid}:{code}", text=label, tags=("kind",))
+        for a in archives:
+            name = str(a.get("name") or "")
+            if not name:
+                continue
+            label = str(a.get("label") or name)
+            self.project_tree.insert(
+                iid, "end", iid=f"archproj:{pid}:{name}",
+                text=f"   [归档] {label}（仅导入）", tags=("archive",))
 
     def _sync_project_list(self, select_iid: str | None = None) -> None:
         if not hasattr(self, "project_tree"):
@@ -376,6 +390,10 @@ class App(tk.Tk):
             parts = iid.split(":")
             if len(parts) == 3:
                 self.open_project_type(parts[1], int(parts[2]))
+        elif iid.startswith("archproj:"):
+            parts = iid.split(":", 2)
+            if len(parts) == 3:
+                self.import_project_archive(parts[1], parts[2])
         return "break"
 
     def open_project_type(self, pid: str, code: int) -> None:
@@ -401,6 +419,24 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def import_project_archive(self, pid: str, name: str) -> None:
+        """从左侧项目树的归档节点进入导入确认（归档不能直接打开）。"""
+        rec = self.project_store.get(pid)
+        if rec is None:
+            return
+        if pid != self.current_project["id"]:
+            self.switch_project(pid)
+        self._expanded_projects.add(pid)
+        path = db.archive_dir_for_db(pm.project_db_path(self.project_store.path_of(rec))) / name
+        try:
+            self.nb.select(2)
+        except Exception:
+            pass
+        try:
+            self.tab_db.import_archive(path=str(path))
+        except Exception as exc:
+            messagebox.showerror("导入归档", str(exc), parent=self)
+
     def _project_tree_menu(self, event) -> None:
         iid = self.project_tree.identify_row(event.y)
         if not iid:
@@ -417,6 +453,12 @@ class App(tk.Tk):
             if len(parts) == 3:
                 menu.add_command(label="打开该板类型",
                                  command=lambda: self.open_project_type(parts[1], int(parts[2])))
+        elif iid.startswith("archproj:"):
+            parts = iid.split(":", 2)
+            if len(parts) == 3:
+                menu.add_command(
+                    label="导入此归档…",
+                    command=lambda p=parts[1], n=parts[2]: self.import_project_archive(p, n))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -542,6 +584,10 @@ class App(tk.Tk):
             pass
 
     def _on_close(self) -> None:
+        try:
+            self.tab_db.shutdown()
+        except Exception:
+            pass
         try:
             self.tab_cloud.shutdown()
         except Exception:
@@ -3240,6 +3286,12 @@ class DatabaseTab(ttk.Frame):
         except Exception as exc:
             self.conn = None
             messagebox.showerror("数据库打不开", f"{self.db_path}\n\n{exc}")
+        self._closing = False
+        self._archive_busy = False
+        self._archive_after_id = None
+        self._visible_archives: dict[str, dict] = {}
+        self._ui_queue: list = []
+        self._ui_after_id = None
 
         self.var_stat = tk.StringVar(value="…")
         bar = ttk.Frame(self)
@@ -3284,7 +3336,15 @@ class DatabaseTab(ttk.Frame):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center")
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda _e: self.preview())
+        self.tree.tag_configure("archive", foreground="#8A8A8A", background="#F3F3F3")
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        arch_bar = ttk.Frame(left)
+        arch_bar.pack(fill="x", pady=(4, 0))
+        ttk.Button(arch_bar, text="导入归档…", command=self.import_archive_via_dialog).pack(side="left")
+        ttk.Button(arch_bar, text="立即归档过期数据",
+                   command=self.run_archive_now).pack(side="left", padx=(6, 0))
+        ttk.Label(left, text="灰色行为超过 7 天的归档包：不可直接打开，只能导入查看。",
+                  style="Sub.TLabel", wraplength=260, justify="left").pack(anchor="w", pady=(4, 0))
         body.add(left, weight=1)
 
         right = ttk.Frame(body)
@@ -3375,6 +3435,8 @@ class DatabaseTab(ttk.Frame):
         self.total = 0
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.refresh()
+        self._archive_after_id = self.after(30000, self._archive_tick)
+        self._ui_schedule_poll()
 
     # ---------------------------------------------------------------- 动作
     def set_project_db(self, db_path) -> None:
@@ -3402,6 +3464,8 @@ class DatabaseTab(ttk.Frame):
 
         合并后在目标板号下保留全部读数：同一时间戳的不同读数按序号追加，完全相同的重复行跳过。
         """
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         sel = [self.tree.item(i, "values")[0] for i in self.tree.selection()]
@@ -3458,6 +3522,8 @@ class DatabaseTab(ttk.Frame):
 
     def drop_board(self) -> None:
         """删掉选中的板（连样本）。用于导错文件、板号被并成假板号时清理。"""
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         board = self._selected()
@@ -3482,6 +3548,8 @@ class DatabaseTab(ttk.Frame):
 
     def transfer_selected(self) -> None:
         """把左侧多选的采集板（连同样本和应答）转移到另一个项目。"""
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         sel = [self.tree.item(i, "values")[0] for i in self.tree.selection()]
@@ -3602,6 +3670,7 @@ class DatabaseTab(ttk.Frame):
     def refresh(self) -> None:
         if self.conn is None:
             return
+        self._visible_archives = {}
         keep = self._selected()
         try:
             labels: dict[str, int | None] = {"（选择板类型）": None, "全部类型": -1}
@@ -3661,10 +3730,41 @@ class DatabaseTab(ttk.Frame):
                                                       str(r.首条)[:19], str(r.末条)[:19]))
             if keep == r.主板号:
                 sel_iid = iid
+        shown_archives = 0
+        try:
+            archives = db.list_archives(self.db_path)
+        except Exception:
+            archives = []
+        for a in archives:
+            name = str(a.get("name") or "")
+            if not name:
+                continue
+            aboards = a.get("boards") or []
+            if tcode is not None:
+                sub = [b for b in aboards if int(b.get("board_type") or 0) == int(tcode)]
+                if not sub:
+                    continue
+                rows = sum(int(b.get("n_rows") or 0) for b in sub)
+                firsts = [str(b.get("first_ts")) for b in sub if b.get("first_ts")]
+                lasts = [str(b.get("last_ts")) for b in sub if b.get("last_ts")]
+            else:
+                rows = int(a.get("rows") or 0)
+                firsts = [str(b.get("first_ts")) for b in aboards if b.get("first_ts")]
+                lasts = [str(b.get("last_ts")) for b in aboards if b.get("last_ts")]
+            self._visible_archives[name] = a
+            label = str(a.get("label") or name).replace(" 之前", "")
+            self.tree.insert("", "end", iid=f"arch:{name}", values=(
+                f"【归档】{label}", "仅导入", f"{rows:,}",
+                min(firsts)[:19] if firsts else "—", max(lasts)[:19] if lasts else "—"),
+                tags=("archive",))
+            shown_archives += 1
         scope = "（全部类型）" if tcode is None else f"（{self.var_type.get()}）"
         self.var_stat.set(
             f"项目「{PROJECT_NAME}」　{st['boards']} 块板 / {st['rows']:,} 条　"
             f"{first} → {last}{scope}")
+        if shown_archives:
+            self.var_stat.set(self.var_stat.get() +
+                              f"　另有 {shown_archives} 个归档包（仅导入）")
         # 程序选中当前板时不再触发一次 preview()，否则同一页会重复查询/刷新。
         self._skip_preview_for = (sel_iid,)
         self.tree.selection_set(sel_iid)
@@ -3722,6 +3822,70 @@ class DatabaseTab(ttk.Frame):
         self.after(0, self._sync_project_sidebar)
         self.after(0, lambda: self.var_tip.set("导入完成：\n" + "\n".join(lines)))
         self.after(0, lambda: self.app.say(f"入库完成，共新增 {total_new:,} 条"))
+
+    def _on_tree_select(self, _event=None) -> None:
+        self.preview()
+
+    def _archive_selected(self) -> dict | None:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        iid = str(sel[0])
+        if not iid.startswith("arch:"):
+            return None
+        return (getattr(self, "_visible_archives", {}) or {}).get(iid.split(":", 1)[1])
+
+    def _block_archive_action(self) -> bool:
+        a = self._archive_selected()
+        if a is None:
+            return False
+        messagebox.showinfo(
+            "归档数据（仅导入）",
+            f"归档包：{a.get('label') or a.get('name')}\n\n"
+            "归档数据不可以直接打开或操作；请点击「导入归档…」导入后再查看。",
+            parent=self)
+        return True
+
+    def shutdown(self) -> None:
+        self._closing = True
+        for attr in ("_archive_after_id", "_ui_after_id"):
+            aid = getattr(self, attr, None)
+            if aid:
+                try:
+                    self.after_cancel(aid)
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        self._archive_after_id = None
+
+    def _ui_schedule_poll(self) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "_ui_after_id", None):
+            return
+        try:
+            self._ui_after_id = self.after(80, self._ui_poll)
+        except Exception:
+            self._ui_after_id = None
+
+    def _ui_poll(self) -> None:
+        self._ui_after_id = None
+        if getattr(self, "_closing", False):
+            return
+        while self._ui_queue:
+            fn = self._ui_queue.pop(0)
+            try:
+                fn()
+            except Exception:
+                try:
+                    self.app.log_event("ERROR", "db", "ui_callback_failed",
+                                       "数据库页后台回调失败",
+                                       {"traceback": traceback.format_exc()})
+                except Exception:
+                    pass
+        self._ui_schedule_poll()
+
+    def _post_ui(self, fn) -> None:
+        """后台线程只入队，由主线程 `_ui_poll` 执行，避免跨线程直接调用 Tk。"""
+        self._ui_queue.append(fn)
 
     def _selected(self) -> str | None:
         """返回选中的主板号；「（全部）」或未选中时返回 None（表示全部板）。"""
@@ -3863,6 +4027,8 @@ class DatabaseTab(ttk.Frame):
             return str(v)
 
     def load_page(self) -> None:
+        if self._archive_selected() is not None:
+            return
         if self.conn is None or not self._type_selected():
             return
         board = self._selected()
@@ -3953,6 +4119,18 @@ class DatabaseTab(ttk.Frame):
 
     def preview(self) -> None:
         """左侧换板时：时间框重新按这块板的实际范围预填，回到第 1 页。"""
+        a = self._archive_selected()
+        if a is not None:
+            self._skip_preview_for = None
+            self._clear_preview()
+            self._block_archive_action()
+            label = a.get("label") or a.get("name")
+            self.var_meta.set(f"归档包：{label}（仅导入）")
+            self.var_tip.set("归档数据不可以直接打开。请点击下方「导入归档…」导入后再查看。")
+            self.var_page.set("归档 · 只能导入")
+            for b in (self.btn_first, self.btn_prev, self.btn_next, self.btn_last):
+                b.state(["disabled"])
+            return
         if not self._type_selected():
             return
         if getattr(self, "_skip_preview_for", None) == tuple(self.tree.selection()):
@@ -4017,6 +4195,8 @@ class DatabaseTab(ttk.Frame):
 
     def sync_range(self) -> None:
         """把时间框预填成当前所选板（或全库）的首末时间。"""
+        if self._archive_selected() is not None:
+            return
         if self.conn is None or not self._type_selected():
             return
         try:
@@ -4076,6 +4256,8 @@ class DatabaseTab(ttk.Frame):
         return "；".join(parts)
 
     def apply_filter(self) -> None:
+        if self._block_archive_action():
+            return
         try:
             self.filt = self._current_filter()
         except ValueError as exc:
@@ -4085,6 +4267,8 @@ class DatabaseTab(ttk.Frame):
         self.load_page()
 
     def clear_filter(self) -> None:
+        if self._block_archive_action():
+            return
         self._reset_conditions()
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.page = 1
@@ -4094,6 +4278,8 @@ class DatabaseTab(ttk.Frame):
     # ---------------------------------------------------------------- 原始报文 / 高级导出（v1.38）
     def export_raw(self) -> None:
         """把库里的原始报文反导出成 .txt（回复帧 + 按读数重编码的 0x36 存储帧）。"""
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         try:
@@ -4133,6 +4319,8 @@ class DatabaseTab(ttk.Frame):
 
     def open_adv_export(self) -> None:
         """高级导出：高自由度定义导出的数据类型、范围、通道、格式。"""
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         try:
@@ -4143,6 +4331,8 @@ class DatabaseTab(ttk.Frame):
         ExportDialog(self, self, f)
 
     def export_filtered(self) -> None:
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         try:
@@ -4183,6 +4373,8 @@ class DatabaseTab(ttk.Frame):
 
     # ------------------------------------------------ 数据包（换电脑搬库）
     def export_pack(self) -> None:
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         default = f"振弦数据库_{dt.datetime.now():%Y%m%d}.vwpkg.zip"
@@ -4229,6 +4421,9 @@ class DatabaseTab(ttk.Frame):
         except Exception as exc:
             messagebox.showerror("这个文件打不开", f"{Path(path).name}\n\n{exc}")
             return
+        if info.get("archive"):
+            self._confirm_archive_import(path, info)
+            return
         boards = info.get("boards") or []
         lines = "\n".join(
             f"    {b['board_no']}　{b.get('n_rows') or 0:,} 条" for b in boards[:8])
@@ -4262,7 +4457,199 @@ class DatabaseTab(ttk.Frame):
         finally:
             conn.close()
 
+    # ---------------------------------------------------------------- 归档（仅导入）
+    def _confirm_archive_import(self, path: str, info: dict) -> None:
+        label = info.get("label") or Path(path).name
+        boards = info.get("boards") or []
+        firsts = [str(b.get("first_ts")) for b in boards if b.get("first_ts")]
+        lasts = [str(b.get("last_ts")) for b in boards if b.get("last_ts")]
+        first = info.get("first") or (min(firsts) if firsts else "—")
+        last = info.get("last") or (max(lasts) if lasts else "—")
+        msg = (
+            f"自动归档包：{label}\n"
+            f"时间范围：{first} → {last}\n"
+            f"打包内容：{len(boards)} 块板 / {int(info.get('rows') or 0):,} 条读数 / "
+            f"{int(info.get('audit_rows') or 0):,} 条阿里云审计 / "
+            f"{int(info.get('raw_files') or 0):,} 个原始 JSON\n\n"
+            "导入会把归档数据合并回当前活动库（相同的行自动跳过），"
+            "归档里的数据不会再次被自动归档。继续导入吗？")
+        if not messagebox.askyesno("导入归档", msg, parent=self):
+            return
+        self.var_tip.set("正在导入归档…")
+        threading.Thread(target=self._import_archive_worker, args=(path,), daemon=True).start()
+
+    def import_archive_via_dialog(self) -> None:
+        if self.conn is None:
+            return
+        adir = db.archive_dir_for_db(self.db_path)
+        path = filedialog.askopenfilename(
+            title="导入归档（仅导入查看）",
+            initialdir=str(adir if adir.is_dir() else self.db_path.parent),
+            filetypes=[("自动归档包", "*.vwarc.zip"), ("Zip 文件", "*.zip"),
+                       ("所有文件", "*.*")])
+        if path:
+            self.import_archive(path)
+
+    def import_archive(self, path: str) -> None:
+        if self.conn is None:
+            return
+        try:
+            info = db.read_package(path)
+        except Exception as exc:
+            messagebox.showerror("这个文件打不开", f"{Path(path).name}\n\n{exc}",
+                                 parent=self)
+            return
+        if not info.get("archive") or info.get("kind") != "archive":
+            messagebox.showwarning(
+                "不是自动归档包",
+                f"{Path(path).name}\n\n这是普通数据包，请用「导入数据包…」导入。",
+                parent=self)
+            return
+        info.setdefault("name", Path(path).name)
+        self._confirm_archive_import(path, info)
+
+    def _import_archive_worker(self, path: str) -> None:
+        conn = None
+        result = None
+        err = None
+        try:
+            conn = db.connect(self.db_path, recompute=False)
+            result = db.import_archive(conn, path)
+        except Exception as exc:
+            err = f"{exc}\n\n{traceback.format_exc()}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if err:
+            self._post_ui(lambda: self.var_tip.set("导入归档失败：\n" + err))
+            self._post_ui(lambda: messagebox.showerror(
+                "导入归档失败", err.splitlines()[0] if err else "未知错误", parent=self))
+            self._post_ui(lambda: self.app.log_event(
+                "ERROR", "db", "db.import_archive_failed", "导入自动归档失败",
+                {"path": path, "traceback": err}))
+            return
+        r = result or {}
+        msg = (
+            f"归档导入完成：{r.get('boards', 0)} 块板 / 包内 {r.get('src_rows', 0):,} 条\n"
+            f"新增 {r.get('new', 0):,} 条，已存在跳过 {r.get('dup', 0):,} 条，"
+            f"库内现有 {r.get('total', 0):,} 条\n"
+            f"恢复审计 {r.get('audit_new', 0):,} 条，恢复原始 JSON {r.get('raw_restored', 0):,} 个；"
+            f"已记录 {r.get('keep_ranges', 0)} 个不重复归档范围和 {r.get('keep_msgs', 0)} 条审计标记。")
+        self._post_ui(lambda: self.var_tip.set(msg))
+        self._post_ui(lambda: self.app.say(
+            f"归档已导入：新增 {r.get('new', 0):,} 条"))
+        self._post_ui(lambda: messagebox.showinfo("导入归档", msg, parent=self))
+        self._post_ui(lambda: self.app.log_event(
+            "INFO", "db", "db.import_archive", f"导入自动归档：{Path(path).name}",
+            {"path": path, "boards": r.get("boards"), "new": r.get("new"),
+             "dup": r.get("dup"), "audit_new": r.get("audit_new"),
+             "raw_restored": r.get("raw_restored")}))
+        self._post_ui(self.refresh)
+        self._post_ui(self._sync_project_sidebar)
+
+    def run_archive_now(self) -> None:
+        if self._archive_busy:
+            messagebox.showinfo("立即归档", "归档正在进行中，请稍候。", parent=self)
+            return
+        days = db.ARCHIVE_DEFAULT_DAYS
+        if not messagebox.askyesno(
+                "立即归档过期数据",
+                f"把当前项目「{PROJECT_NAME}」中超过 {days} 天的读数、阿里云审计和原始 JSON "
+                "打包到项目的「归档」目录，并从活动库移除。\n\n"
+                "归档包会显示为灰色，不能直接打开；需要时点「导入归档…」导入查看。\n"
+                "继续吗？",
+                parent=self):
+            return
+        self._archive_worker(auto=False)
+
+    def _archive_tick(self) -> None:
+        self._archive_after_id = None
+        if getattr(self, "_closing", False):
+            return
+        self._archive_worker(auto=True)
+        if not getattr(self, "_closing", False):
+            try:
+                self._archive_after_id = self.after(600000, self._archive_tick)
+            except Exception:
+                self._archive_after_id = None
+
+    def _archive_worker(self, auto: bool) -> None:
+        if getattr(self, "_archive_busy", False) or getattr(self, "_closing", False):
+            return
+        if self.conn is None:
+            return
+        self._archive_busy = True
+        dbp = Path(self.db_path)
+
+        def work() -> None:
+            conn = None
+            res = None
+            err = None
+            try:
+                conn = db.connect(dbp, recompute=False)
+                res = db.archive_older_than(
+                    conn, dbp, days=db.ARCHIVE_DEFAULT_DAYS,
+                    app_version=APP_VERSION)
+            except Exception as exc:
+                err = f"{exc}\n\n{traceback.format_exc()}"
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._post_ui(lambda: self._archive_finished(dbp, res, err, auto))
+
+        threading.Thread(target=work, name="db-archive", daemon=True).start()
+
+    def _archive_finished(self, dbp: Path, res: dict | None, err: str | None,
+                         auto: bool) -> None:
+        self._archive_busy = False
+        if getattr(self, "_closing", False):
+            return
+        if err:
+            first = (err.splitlines() or ["未知错误"])[0]
+            self.app.log_event("ERROR", "db", "db.archive_failed",
+                               f"自动归档失败：{first}", {"traceback": err, "auto": auto})
+            if auto:
+                self.app.say("自动归档失败，稍后自动重试")
+            else:
+                self.var_tip.set("归档失败：\n" + err)
+                messagebox.showerror("归档失败", first, parent=self)
+            return
+        r = res or {}
+        if not r.get("created"):
+            if not auto:
+                msg = f"没有超过 {db.ARCHIVE_DEFAULT_DAYS} 天的数据需要归档。"
+                self.var_tip.set(msg)
+                messagebox.showinfo("立即归档", msg, parent=self)
+            return
+        msg = (
+            f"已归档 {r.get('rows', 0):,} 条读数、{r.get('audit_rows', 0):,} 条阿里云审计、"
+            f"{r.get('raw_files', 0):,} 个原始 JSON（{r.get('label', '')}）\n"
+            f"归档包：{r.get('path', '')}\n\n"
+            "归档包已显示为灰色，不能直接打开；需要时点「导入归档…」导入查看。")
+        self.app.log_event(
+            "INFO", "db", "db.archive",
+            f"自动归档 {r.get('rows', 0):,} 条读数：{Path(str(r.get('path', ''))).name}",
+            {"path": r.get("path"), "rows": r.get("rows"),
+             "audit_rows": r.get("audit_rows"), "raw_files": r.get("raw_files"),
+             "boards": r.get("boards"), "cutoff": r.get("cutoff"), "auto": auto})
+        if Path(dbp) == Path(self.db_path):
+            self.var_tip.set(msg)
+            self.refresh()
+        self._sync_project_sidebar()
+        if auto:
+            self.app.say(f"自动归档 {r.get('rows', 0):,} 条：{Path(str(r.get('path', ''))).name}")
+        else:
+            messagebox.showinfo("归档完成", msg, parent=self)
+
     def export_wide(self) -> None:
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         try:
@@ -4298,6 +4685,8 @@ class DatabaseTab(ttk.Frame):
             conn.close()
 
     def export_long(self) -> None:
+        if self._block_archive_action():
+            return
         if self.conn is None:
             return
         try:

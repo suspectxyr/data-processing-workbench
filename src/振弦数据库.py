@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sqlite3
 import tempfile
 import zipfile
@@ -117,6 +118,21 @@ CREATE INDEX IF NOT EXISTS idx_reply_board ON reply(board_no, recv_ts);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
+);
+CREATE TABLE IF NOT EXISTS archive_keep (
+    board_no   TEXT NOT NULL,
+    first_ts   TEXT NOT NULL,
+    last_ts    TEXT NOT NULL,
+    archive_name TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    PRIMARY KEY (board_no, first_ts, last_ts, archive_name)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_keep_board
+    ON archive_keep(board_no, first_ts, last_ts);
+CREATE TABLE IF NOT EXISTS archive_keep_message (
+    message_id TEXT PRIMARY KEY,
+    archive_name TEXT NOT NULL,
+    imported_at TEXT NOT NULL
 );
 """
 
@@ -271,7 +287,7 @@ def _kind_of_board(conn: sqlite3.Connection, board_id: int) -> int:
 
 
 # ------------------------------------------------------------------ 连接与迁移
-def connect(path: Path | str) -> sqlite3.Connection:
+def connect(path: Path | str, recompute: bool = True) -> sqlite3.Connection:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=30)
@@ -285,7 +301,8 @@ def connect(path: Path | str) -> sqlite3.Connection:
         _migrate_legacy(conn)
         normalize_board_types(conn, commit=False)
         backfill_samples_from_replies(conn)
-        _recompute_board_stats(conn)
+        if recompute:
+            _recompute_board_stats(conn)
         conn.commit()
         return conn
     except Exception:
@@ -1989,6 +2006,407 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
             sc.close()
     return {"boards": len(id_map), "src_rows": src_rows, "new": new_count,
             "dup": max(0, src_rows - new_count), "total": after}
+
+
+# ------------------------------------------------------------------ 超过 7 天的数据打包归档
+ARCHIVE_SUFFIX = ".vwarc.zip"
+ARCHIVE_DIR_NAME = "归档"
+ARCHIVE_DEFAULT_DAYS = 7
+_AUDIT_TIME_SQL = ("CASE WHEN m.message_ts IS NOT NULL AND m.message_ts<>'' "
+                   "THEN m.message_ts ELSE COALESCE(m.fetched_at,'') END")
+
+
+def archive_dir_for_db(db_path: Path | str) -> Path:
+    return Path(db_path).resolve().parent.parent / ARCHIVE_DIR_NAME
+
+
+def raw_dir_for_db(db_path: Path | str) -> Path:
+    return Path(db_path).resolve().parent.parent / "数据" / "阿里云原始"
+
+
+def _raw_file_name(message_id: str) -> str:
+    """与 aliyun_cloud._write_raw_archive 相同的文件名规则。"""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(message_id or ""))[:120]
+    return f"{safe or 'unknown'}.json"
+
+
+def _archive_file_info(path: Path | str) -> dict:
+    p = Path(path)
+    info = read_package(p)
+    boards = info.get("boards") or []
+    firsts = [str(b.get("first_ts")) for b in boards if b.get("first_ts")]
+    lasts = [str(b.get("last_ts")) for b in boards if b.get("last_ts")]
+    info.update({
+        "name": p.name,
+        "path": str(p),
+        "size": int(p.stat().st_size),
+        "mtime": dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "rows": int(info.get("rows") or 0),
+        "first": min(firsts) if firsts else "",
+        "last": max(lasts) if lasts else "",
+        "boards": boards,
+        "boards_count": len(boards),
+    })
+    return info
+
+
+def list_archives(db_path: Path | str) -> list[dict]:
+    """列出该数据库所在项目的归档包（按时间倒序；损坏的包忽略）。"""
+    d = archive_dir_for_db(db_path)
+    if not d.is_dir():
+        return []
+    out: list[dict] = []
+    for p in sorted(d.glob(f"*{ARCHIVE_SUFFIX}"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            out.append(_archive_file_info(p))
+        except Exception:
+            continue
+    return out
+
+
+def archive_older_than(conn: sqlite3.Connection, db_path: Path | str,
+                       days: int = ARCHIVE_DEFAULT_DAYS, app_version: str = "",
+                       now: dt.datetime | None = None) -> dict:
+    """把超过 days 天的样本/阿里云审计/原始 JSON 打包，并从活动库移出。
+
+    只有归档 zip 校验通过、活动库删除事务提交后，才删除原始 JSON 文件；
+    导入归档时恢复数据并记录 archive_keep，避免导入的数据被立即再次归档。
+    """
+    dbp = Path(db_path).resolve()
+    now_dt = now if isinstance(now, dt.datetime) else dt.datetime.now()
+    days = max(1, int(days))
+    cutoff_dt = now_dt - dt.timedelta(days=days)
+    cutoff = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S.000")
+    if conn.in_transaction:
+        conn.commit()
+
+    old_counts: dict[str, int] = {}
+    board_info: dict[int, dict] = {}
+    for s in _schema_tables(conn):
+        sql = f"""
+            SELECT s.board_id, b.board_no, COUNT(*) AS n,
+                   MIN(s.ts) AS a, MAX(s.ts) AS z
+            FROM {s.table} s
+            JOIN board b ON b.id = s.board_id
+            WHERE s.ts < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM archive_keep k
+                  WHERE k.board_no = b.board_no
+                    AND s.ts >= k.first_ts AND s.ts <= k.last_ts)
+            GROUP BY s.board_id, b.board_no
+        """
+        for r in conn.execute(sql, (cutoff,)).fetchall():
+            n = int(r["n"])
+            old_counts[s.table] = old_counts.get(s.table, 0) + n
+            bid = int(r["board_id"])
+            info = board_info.setdefault(bid, {
+                "board_no": str(r["board_no"] or ""),
+                "first": str(r["a"] or ""), "last": str(r["z"] or ""), "n": 0,
+            })
+            info["n"] += n
+            if r["a"] and (not info["first"] or str(r["a"]) < info["first"]):
+                info["first"] = str(r["a"])
+            if r["z"] and (not info["last"] or str(r["z"]) > info["last"]):
+                info["last"] = str(r["z"])
+
+    has_audit = _schema_table_exists(conn, "aliyun_message")
+    audit_ids: list[str] = []
+    if has_audit:
+        q = f"""
+            SELECT m.message_id FROM aliyun_message m
+            WHERE ({_AUDIT_TIME_SQL}) < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM archive_keep_message k
+                  WHERE k.message_id = m.message_id)
+        """
+        audit_ids = [str(r[0]) for r in conn.execute(q, (cutoff,)).fetchall()]
+    audit_rows = len(audit_ids)
+    sample_rows = sum(old_counts.values())
+    if sample_rows == 0 and audit_rows == 0:
+        return {"created": False, "path": None, "rows": 0, "audit_rows": 0,
+                "raw_files": 0, "raw_removed": 0, "raw_missing": 0, "boards": 0,
+                "cutoff": cutoff, "label": ""}
+
+    raw_dir = raw_dir_for_db(dbp)
+    raw_files: list[Path] = []
+    raw_missing = 0
+    for mid in audit_ids:
+        rp = raw_dir / _raw_file_name(mid)
+        if rp.is_file():
+            raw_files.append(rp)
+        else:
+            raw_missing += 1
+
+    arch_dir = archive_dir_for_db(dbp)
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    label = f"{cutoff_dt:%Y-%m-%d %H:%M} 之前"
+    stem = f"归档_{now_dt:%Y%m%d_%H%M%S}_旧于{cutoff_dt:%Y%m%d_%H%M}"
+    final = arch_dir / f"{stem}{ARCHIVE_SUFFIX}"
+    k = 2
+    while final.exists():
+        final = arch_dir / f"{stem}_{k}{ARCHIVE_SUFFIX}"
+        k += 1
+    tmp_zip = arch_dir / (final.name + ".part")
+    manifest: dict = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="vwarc_") as tmp:
+            snap = Path(tmp) / PACKAGE_DB
+            ac = connect(snap, recompute=False)
+            try:
+                ac.execute("ATTACH DATABASE ? AS src", (dbp.as_posix(),))
+                try:
+                    ids = list(board_info.keys())
+                    for start in range(0, len(ids), 400):
+                        chunk = ids[start:start + 400]
+                        marks = ",".join("?" * len(chunk))
+                        ac.execute(
+                            "INSERT OR REPLACE INTO board(id, board_no, board_type, module, "
+                            "board_full, first_ts, last_ts, n_rows, updated_at) "
+                            "SELECT id, board_no, board_type, module, board_full, first_ts, "
+                            "last_ts, n_rows, updated_at FROM src.board WHERE id IN (" + marks + ")",
+                            chunk)
+                    for s in _schema_tables(conn):
+                        if int(old_counts.get(s.table, 0)) <= 0:
+                            continue
+                        ac.execute(
+                            f"INSERT INTO {s.table} SELECT * FROM src.{s.table} s "
+                            "WHERE s.ts < ? AND NOT EXISTS ("
+                            "  SELECT 1 FROM src.archive_keep k "
+                            "  WHERE k.board_no = (SELECT b.board_no FROM src.board b WHERE b.id = s.board_id) "
+                            "    AND s.ts >= k.first_ts AND s.ts <= k.last_ts)",
+                            (cutoff,))
+                    if audit_rows:
+                        row = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type='table' AND name='aliyun_message'"
+                        ).fetchone()
+                        if row is not None and row[0]:
+                            ac.execute(row[0])
+                            acols = [str(r[1]) for r in conn.execute(
+                                "PRAGMA table_info(aliyun_message)")]
+                            src_cols = ",".join(f'm."{c}"' for c in acols)
+                            dst_cols = ",".join(f'"{c}"' for c in acols)
+                            ac.execute(
+                                f"INSERT INTO aliyun_message({dst_cols}) SELECT {src_cols} "
+                                "FROM src.aliyun_message m "
+                                f"WHERE ({_AUDIT_TIME_SQL}) < ? AND NOT EXISTS ("
+                                "  SELECT 1 FROM src.archive_keep_message k "
+                                "  WHERE k.message_id = m.message_id)",
+                                (cutoff,))
+                    ac.commit()
+                    ac.execute("DETACH DATABASE src")
+                    _recompute_board_stats(ac)
+                    ac.commit()
+                except Exception:
+                    try:
+                        ac.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        ac.execute("DETACH DATABASE src")
+                    except Exception:
+                        pass
+                    raise
+                arch_boards = []
+                for r in ac.execute(
+                        "SELECT board_no, board_type, module, board_full, first_ts, last_ts, n_rows "
+                        "FROM board ORDER BY board_no"):
+                    arch_boards.append({
+                        "board_no": r["board_no"], "board_type": r["board_type"],
+                        "module": r["module"], "board_full": r["board_full"],
+                        "n_rows": int(r["n_rows"] or 0),
+                        "first_ts": r["first_ts"], "last_ts": r["last_ts"],
+                    })
+                tables: dict[str, int] = {}
+                rows_total = 0
+                for s in _schema_tables(ac):
+                    n = int(ac.execute(f"SELECT COUNT(*) FROM {s.table}").fetchone()[0])
+                    if n:
+                        tables[s.table] = n
+                    rows_total += n
+                arch_audit = (int(ac.execute(
+                    "SELECT COUNT(*) FROM aliyun_message").fetchone()[0])
+                    if _schema_table_exists(ac, "aliyun_message") else 0)
+                try:
+                    ac.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    ac.execute("PRAGMA journal_mode=DELETE")
+                except Exception:
+                    pass
+            finally:
+                ac.close()
+            manifest = {
+                "app": "数据处理工作台", "app_version": app_version, "format": 2,
+                "kind": "archive", "archive": True,
+                "exported_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "created_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "cutoff": cutoff, "retention_days": days, "label": label,
+                "note": f"自动归档：{label} 的数据（保留最近 {days} 天）；"
+                        "只能导入，不能直接打开。",
+                "boards": arch_boards, "rows": rows_total, "tables": tables,
+                "audit_rows": arch_audit, "raw_files": len(raw_files),
+                "raw_missing": raw_missing, "source_project": dbp.parent.parent.name,
+            }
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED,
+                                 compresslevel=6) as zf:
+                zf.write(snap, PACKAGE_DB)
+                zf.writestr(PACKAGE_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
+                for rp in raw_files:
+                    zf.write(rp, f"raw/{rp.name}")
+        with zipfile.ZipFile(tmp_zip) as zf:
+            bad = zf.testzip()
+            if bad:
+                raise IOError(f"归档校验失败：{bad}")
+        tmp_zip.replace(final)
+    except Exception:
+        try:
+            tmp_zip.unlink()
+        except OSError:
+            pass
+        raise
+
+    # 归档包已经写好并校验通过；现在从活动库移出旧数据。
+    try:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        for s in _schema_tables(conn):
+            if s.table not in old_counts:
+                continue
+            conn.execute(
+                f"DELETE FROM {s.table} WHERE ts < ? AND NOT EXISTS ("
+                "  SELECT 1 FROM archive_keep k "
+                f"  WHERE k.board_no = (SELECT b.board_no FROM board b WHERE b.id = {s.table}.board_id) "
+                f"    AND {s.table}.ts >= k.first_ts AND {s.table}.ts <= k.last_ts)",
+                (cutoff,))
+        if audit_ids:
+            conn.execute(
+                "DELETE FROM aliyun_message AS m "
+                f"WHERE ({_AUDIT_TIME_SQL}) < ? AND NOT EXISTS ("
+                "  SELECT 1 FROM archive_keep_message k "
+                "  WHERE k.message_id = m.message_id)",
+                (cutoff,))
+        if board_info:
+            _recompute_board_stats(conn, list(board_info.keys()))
+            for bid in board_info:
+                r = conn.execute("SELECT n_rows FROM board WHERE id=?", (bid,)).fetchone()
+                if r is not None and int(r["n_rows"] or 0) == 0:
+                    conn.execute("DELETE FROM board WHERE id=?", (bid,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        try:
+            final.unlink()
+        except OSError:
+            pass
+        raise
+
+    raw_removed = 0
+    for rp in raw_files:
+        try:
+            rp.unlink()
+            raw_removed += 1
+        except OSError:
+            pass
+    return {
+        "created": True, "path": str(final), "size": int(final.stat().st_size),
+        "rows": int(manifest.get("rows") or 0),
+        "audit_rows": int(manifest.get("audit_rows") or 0),
+        "raw_files": len(raw_files), "raw_removed": raw_removed,
+        "raw_missing": raw_missing, "boards": len(manifest.get("boards") or []),
+        "cutoff": cutoff, "label": label, "manifest": manifest,
+    }
+
+
+def import_archive(conn: sqlite3.Connection, path: Path | str) -> dict:
+    """导入一个 7 天归档包：合并样本、恢复阿里云审计和原始 JSON，并保护导入行不被自动重归档。"""
+    path = Path(path)
+    name = path.name
+    info = read_package(path)
+    if not info.get("archive"):
+        raise ValueError("这不是自动归档包（缺少 archive 标记）")
+    label = f"归档导入 {name}"
+    r = import_package(conn, path, src_label=label)
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    audit_new = 0
+    raw_restored = 0
+    keep_msgs = 0
+    keep_ranges = 0
+    with tempfile.TemporaryDirectory(prefix="vwarcimp_") as tmp:
+        with zipfile.ZipFile(path) as zf:
+            if PACKAGE_DB not in zf.namelist():
+                raise ValueError("不是本软件的数据包：里面没有 振弦库.db")
+            zf.extract(PACKAGE_DB, tmp)
+        src_path = Path(tmp) / PACKAGE_DB
+        sc = sqlite3.connect(str(src_path))
+        sc.row_factory = sqlite3.Row
+        has_audit = sc.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliyun_message'"
+        ).fetchone() is not None
+        audit_sql = ""
+        audit_cols: list[str] = []
+        if has_audit:
+            row = sc.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='aliyun_message'"
+            ).fetchone()
+            audit_sql = str(row[0] or "") if row is not None else ""
+            audit_cols = [str(x[1]) for x in sc.execute("PRAGMA table_info(aliyun_message)")]
+        sc.close()
+        conn.execute("ATTACH DATABASE ? AS arc", (src_path.as_posix(),))
+        try:
+            if has_audit and audit_sql:
+                if not _schema_table_exists(conn, "aliyun_message"):
+                    conn.execute(audit_sql)
+                if audit_cols:
+                    col_sql = ",".join(f'"{c}"' for c in audit_cols)
+                    before = conn.total_changes
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO aliyun_message({col_sql}) "
+                        f"SELECT {col_sql} FROM arc.aliyun_message")
+                    audit_new = conn.total_changes - before
+                    before = conn.total_changes
+                    conn.execute(
+                        "INSERT OR IGNORE INTO archive_keep_message(message_id, archive_name, imported_at) "
+                        "SELECT message_id, ?, ? FROM arc.aliyun_message", (name, now))
+                    keep_msgs = conn.total_changes - before
+            before = conn.total_changes
+            conn.execute(
+                "INSERT OR IGNORE INTO archive_keep(board_no, first_ts, last_ts, archive_name, imported_at) "
+                "SELECT board_no, first_ts, last_ts, ?, ? FROM arc.board "
+                "WHERE first_ts IS NOT NULL AND last_ts IS NOT NULL", (name, now))
+            keep_ranges = conn.total_changes - before
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            try:
+                conn.execute("DETACH DATABASE arc")
+            except Exception:
+                pass
+    dbp = None
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if isinstance(row, sqlite3.Row):
+            if row["name"] == "main" and row["file"]:
+                dbp = Path(row["file"])
+        elif len(row) > 2 and row[1] == "main" and row[2]:
+            dbp = Path(row[2])
+    if dbp is not None:
+        raw_dir = raw_dir_for_db(dbp)
+        with zipfile.ZipFile(path) as zf:
+            for n in zf.namelist():
+                if not (n.startswith("raw/") and n.lower().endswith(".json")):
+                    continue
+                base = Path(n).name
+                if not base or base in (".", ".."):
+                    continue
+                target = raw_dir / base
+                if target.exists():
+                    continue
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(n))
+                raw_restored += 1
+    r.update({"archive": True, "audit_new": audit_new, "raw_restored": raw_restored,
+              "keep_msgs": keep_msgs, "keep_ranges": keep_ranges})
+    return r
 
 
 # ------------------------------------------------------------------ 反导出原始报文（仅 04/09 应变）
