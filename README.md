@@ -57,7 +57,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.5.exe
+DataProcessingWorkbench_Setup_v2.6.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -118,7 +118,7 @@ python tests\smoke_v21.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app250 --workpath build_ws250 --specpath build_ws250 ^
+  --distpath dist_app260 --workpath build_ws260 --specpath build_ws260 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   src\数据处理工作台.py
 ```
@@ -126,12 +126,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app250\数据处理工作台\数据处理工作台.exe","dist_app250\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app260\数据处理工作台\数据处理工作台.exe","dist_app260\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.5" --distpath dist_setup250 ^
+  --name "数据处理工作台_安装程序_v2.6" --distpath dist_setup260 ^
   packaging\安装器.py
 ```
 
@@ -148,6 +148,7 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 ## 更新记录
 
+- **v2.6（2026-12-30）**：修复阿里云采集手动立即拉取与定时拉取并发操作同一设备导致 `UNIQUE constraint failed: aliyun_message.message_id` 失败的问题——手动拉取现在也按设备占用/释放互斥标记，正在拉取的设备会被自动跳过；停止/重启定时采集不再清空仍运行任务的占用标记，被取消的排队任务也会自动释放；定时采集停止后仍可手动立即拉取；界面遇到设备正在拉取时提示稍候，不再误报已提交。补充并发互斥回归测试与界面冒烟。
 - **v2.5（2026-12-30）**：数据库自动归档——当前项目打开 30 秒后自动把超过 7 天的样本、阿里云采集审计记录与原始 JSON 打成 `*.vwarc.zip` 放到项目 `归档` 目录并从活动库移出，之后每 10 分钟检查，也可手动「立即归档过期数据」；归档包在项目树和数据库列表中显示为灰色「仅导入」，不能直接打开或操作，只能点「导入归档…」/归档节点确认导入，导入后恢复样本、审计和原始 JSON 并避免被再次自动归档；新增 `test_归档.py`（20 项）与 `smoke_归档.py` 回归测试。
 - **v2.4（2026-12-30）**：修复数据库页打开大数据量项目时卡死/无响应——分页查询改为 SQLite 侧排序与 LIMIT/OFFSET，SQLite 不再把整张样本表加载进 pandas 后再切 100 行；`count_samples`（无筛选时）、`span`、`stats(type)` 改读 board 摘要，避免每次刷新扫描几十万行；跨类型分页每表取 top-N 后合并，筛选计数与分页结果保持一致；打开项目后不再重复刷新/预览。实测含 504,666 条加速度样本的副本项目，数据库页打开耗时由约 33 秒降至 0.5 秒；补充分页/摘要/筛选一致性回归测试（`test_分类型数据库.py` 52 项通过）。
 - **v2.3（2026-12-30）**：阿里云登录态跨重启保留——登录成功后用当前 Windows 用户的 DPAPI 加密保存阿里云 Cookie（含会话 Cookie）到专用配置目录的 `aliyun_session.dat`，关闭工作台再次打开自动恢复；进入「④ 阿里云采集」页时若已有保存的登录态会自动检测并恢复，未登录才需要重新输入账号密码；不保存账号、密码或短信验证码。另修复 DeviceName 被强制转小写导致 `PD01000000000002` 等大写设备拉取为 0 的问题；支持 PD01 报文（3 字节通讯模块前缀、0x31/0xE1 数据命令、加速度网关批量帧、DATASTART/DATAEND 控制帧）；优化大批量日志入库：仅查询本批时间戳的已有序号，并把板统计重算延后到整轮拉取结束统一执行。新增真实 Chrome 重启冒烟 `tests/smoke_阿里云登录持久化.py` 与解析/持久化自测。

@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.3）。
+"""阿里云物联网平台日志拉取（v2.6）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态，**不保存**账号密码/令牌到配置；
 支持登录后手机短信验证码：软件内点击发送验证码并提交 6 位验证码完成登录。
 登录成功后将阿里云 Cookie（含会话 Cookie）用 Windows 当前用户的 DPAPI 加密保存，
 下次启动自动恢复，关闭工作台再打开无需重复登录。
+手动立即拉取与定时拉取按设备互斥，避免同一设备并发拉取造成 MessageId 主键冲突。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
 网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
@@ -1902,7 +1903,6 @@ class AliyunCollector:
             if not any(d.get("enabled", True) for d in self.config["devices"]):
                 raise CloudError("没有启用的设备，请先添加并勾选启用设备")
             self._stop.clear()
-            self._inflight.clear()
             now = time.time()
             self._next_due = {_device_key(d): now for d in self.config["devices"]
                               if d.get("enabled", True)}
@@ -1924,7 +1924,6 @@ class AliyunCollector:
             ex = self._executor
             self._worker = None
             self._executor = None
-            self._inflight.clear()
         if w is not None and w.is_alive():
             w.join(timeout=2.0)
         if ex is not None:
@@ -1955,7 +1954,9 @@ class AliyunCollector:
             for d in due:
                 if ex is not None:
                     try:
-                        ex.submit(self._run_device_task, d)
+                        fut = ex.submit(self._run_device_task, d)
+                        fut.add_done_callback(
+                            lambda _f, k=_device_key(d): self._release_device(k))
                     except RuntimeError:
                         with self._lock:
                             self._inflight.discard(_device_key(d))
@@ -1970,28 +1971,55 @@ class AliyunCollector:
         except Exception as exc:
             self.add_event(f"{dev.get('device')}: 拉取失败 {exc}")
         finally:
-            with self._lock:
-                self._inflight.discard(key)
+            self._release_device(key)
+
+    def _claim_device(self, key: str) -> bool:
+        """按设备占用拉取权；已占用返回 False。用于手动与定时任务互斥。"""
+        with self._lock:
+            if key in self._inflight:
+                return False
+            self._inflight.add(key)
+            return True
+
+    def _release_device(self, key: str) -> None:
+        with self._lock:
+            self._inflight.discard(key)
 
     def trigger_now(self) -> bool:
         """非阻塞立即拉取所有启用设备（即使调度器未启动）。"""
         self.ensure_project()
         with self._lock:
             keys = [_device_key(d) for d in self.config["devices"] if d.get("enabled", True)]
+            available = [k for k in keys if k not in self._inflight]
         if not keys:
             self.add_event("没有启用的设备，无法拉取")
+            return False
+        if not available:
+            self.add_event("已有拉取任务在运行，已跳过重复手动拉取")
             return False
 
         def run() -> None:
             for k in keys:
-                if self._stop.is_set():
-                    break
+                # 每台设备在真正开始前才占用，避免把可并行拉取的设备提前锁住；
+                # 若调度器或另一手动任务已占用，就跳过该设备，避免同设备重复拉取。
+                if not self._claim_device(k):
+                    self.add_event(f"{k.split('|')[-1]}: 已有拉取任务在运行，跳过手动拉取")
+                    continue
                 try:
                     self.poll_device(k)
                 except Exception as exc:
                     self.add_event(f"{k.split('|')[-1]}: 手动拉取失败 {exc}")
+                finally:
+                    self._release_device(k)
 
-        threading.Thread(target=run, name="aliyun-manual", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="aliyun-manual", daemon=True).start()
+        except Exception:
+            raise
+        skipped = [k for k in keys if k not in available]
+        if skipped:
+            names = "、".join(k.split("|")[-1] for k in skipped)
+            self.add_event(f"已有拉取任务在运行，跳过：{names}")
         self.add_event("已提交手动拉取任务")
         return True
 
@@ -2000,14 +2028,23 @@ class AliyunCollector:
         if self._find_device(dev_key) is None:
             raise CloudError("设备不存在或已删除")
         self.ensure_project()
+        if not self._claim_device(dev_key):
+            self.add_event(f"{dev_key.split('|')[-1]}: 已有拉取任务在运行，已跳过重复手动拉取")
+            return False
 
         def run() -> None:
             try:
                 self.poll_device(dev_key)
             except Exception as exc:
                 self.add_event(f"{dev_key.split('|')[-1]}: 手动拉取失败 {exc}")
+            finally:
+                self._release_device(dev_key)
 
-        threading.Thread(target=run, name="aliyun-manual-one", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="aliyun-manual-one", daemon=True).start()
+        except Exception:
+            self._release_device(dev_key)
+            raise
         self.add_event(f"已提交手动拉取任务：{dev_key.split('|')[-1]}")
         return True
 

@@ -8,6 +8,7 @@ import pathlib
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
@@ -501,6 +502,98 @@ def main():
     check("collector saves login state before closing browser",
           persist_gw.saved >= 1 and persist_gw.closed == 1,
           [persist_gw.saved, persist_gw.closed])
+
+    # 5.9) v2.6 手动与定时拉取按设备互斥：避免同一 MessageId 并发写入导致 UNIQUE 冲突
+    conc_dir = tmp / "app_conc"
+    conc_dir.mkdir()
+    cfg_c = ac.default_config()
+    cfg_c.update({"instance_id": "iot-test", "devices": [
+        {"device": "04000000000341", "product_key": "g4mtQ5bcBrI", "enabled": True,
+         "interval_sec": 900, "lookback_min": 5},
+        {"device": "04000000000342", "product_key": "g4mtQ5bcBrI", "enabled": True,
+         "interval_sec": 900, "lookback_min": 5},
+    ]})
+    ac.save_config(conc_dir, cfg_c)
+    cc = ac.AliyunCollector(conc_dir, gateway_factory=lambda _c: EmptyGw())
+    key_a = ac._device_key(cc.config["devices"][0])
+    key_b = ac._device_key(cc.config["devices"][1])
+    release = threading.Event()
+    started = []
+    calls = []
+
+    def _fake_poll(k):
+        calls.append(k)
+        started.append(k)
+        release.wait(5.0)
+        return {"fetched": 0, "new_messages": 0, "samples_new": 0,
+                "skipped_dup": 0, "parse_errors": 0, "control_frames": 0}
+
+    cc.poll_device = _fake_poll
+    r1 = cc.trigger_device(key_a)
+    deadline = time.time() + 3.0
+    while time.time() < deadline and key_a not in started:
+        time.sleep(0.01)
+    snap_busy = cc.snapshot()
+    r2 = cc.trigger_device(key_a)
+    events_dup = [e["text"] for e in cc.snapshot()["events"]]
+    check("manual trigger claims device",
+          r1 is True and key_a in started and key_a in snap_busy["inflight"],
+          (r1, started, snap_busy["inflight"]))
+    check("duplicate manual pull skipped",
+          r2 is False and calls.count(key_a) == 1
+          and any("已跳过重复手动拉取" in e for e in events_dup),
+          (r2, calls, events_dup[-2:]))
+    check("scheduler claim blocks manual trigger",
+          cc._claim_device(key_b) is True and cc.trigger_device(key_b) is False
+          and key_b not in calls,
+          calls)
+    # key_a 仍在手动拉取、key_b 被模拟的调度任务占用 → 立即拉取全部应全部跳过
+    r_all_busy = cc.trigger_now()
+    events_all_busy = [e["text"] for e in cc.snapshot()["events"]]
+    check("trigger_now skips when all devices busy",
+          r_all_busy is False and len(calls) == 1
+          and any("已跳过重复手动拉取" in e for e in events_all_busy),
+          (r_all_busy, calls, events_all_busy[-2:]))
+    cc._release_device(key_b)
+    # 释放 key_b 后，全部拉取只会启动 key_b，key_a 仍被跳过
+    r_all_partial = cc.trigger_now()
+    deadline = time.time() + 3.0
+    while time.time() < deadline and key_b not in started:
+        time.sleep(0.01)
+    check("trigger_now skips only busy device",
+          r_all_partial is True and calls.count(key_a) == 1 and calls.count(key_b) == 1
+          and key_a in cc.snapshot()["inflight"] and key_b in cc.snapshot()["inflight"],
+          (r_all_partial, calls, cc.snapshot()["inflight"]))
+    release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline and set([key_a, key_b]) & set(cc.snapshot()["inflight"]):
+        time.sleep(0.02)
+    check("manual claims released after finish",
+          key_a not in cc.snapshot()["inflight"] and key_b not in cc.snapshot()["inflight"],
+          cc.snapshot()["inflight"])
+    # 停止定时采集不应清空仍被运行中任务占用的互斥标记，也不应阻止新的手动拉取
+    cc._claim_device(key_b)
+    cc._running = True
+    cc.stop()
+    check("stop keeps active inflight claim",
+          key_b in cc.snapshot()["inflight"], cc.snapshot()["inflight"])
+    cc._release_device(key_b)
+    release.clear()
+    baseline = len(calls)
+    r_after_stop = cc.trigger_now()
+    deadline = time.time() + 3.0
+    while time.time() < deadline and len(calls) < baseline + 2:
+        time.sleep(0.02)
+    release.set()
+    deadline = time.time() + 3.0
+    while time.time() < deadline and (key_a in cc.snapshot()["inflight"]
+                                      or key_b in cc.snapshot()["inflight"]):
+        time.sleep(0.02)
+    check("manual trigger works after scheduler stopped",
+          r_after_stop is True and len(calls) == baseline + 2
+          and cc.snapshot()["inflight"] == [],
+          (r_after_stop, len(calls), baseline, cc.snapshot()["inflight"]))
+    cc.shutdown()
 
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)

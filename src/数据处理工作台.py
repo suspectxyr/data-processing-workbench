@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.5 · 2026-12-30"
+APP_VERSION = "v2.6 · 2026-12-30"
 
 import pandas as pd  # noqa: E402
 
@@ -8986,8 +8986,11 @@ class CloudTab(ttk.Frame):
         if not self._save_config(silent=True):
             return
         try:
-            self.aliyun.trigger_now()
-            self.var_login_status.set("已提交手动拉取（全部启用设备）")
+            started = self.aliyun.trigger_now()
+            if started:
+                self.var_login_status.set("已提交手动拉取（正在拉取的设备自动跳过）")
+            else:
+                self.var_login_status.set("已有拉取任务在运行，请稍候")
             self._reload_projects_if_needed()
         except Exception as exc:
             self.var_login_status.set(f"手动拉取失败：{exc}")
@@ -9001,8 +9004,11 @@ class CloudTab(ttk.Frame):
         if not self._save_config(silent=True):
             return
         try:
-            self.aliyun.trigger_device(key)
-            self.var_login_status.set(f"已提交手动拉取：{key.split('|')[-1]}")
+            started = self.aliyun.trigger_device(key)
+            if started:
+                self.var_login_status.set(f"已提交手动拉取：{key.split('|')[-1]}")
+            else:
+                self.var_login_status.set("该设备正在拉取中，请稍候")
             self._reload_projects_if_needed()
         except Exception as exc:
             self.var_login_status.set(f"手动拉取失败：{exc}")

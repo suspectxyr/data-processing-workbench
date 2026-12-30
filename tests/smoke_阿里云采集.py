@@ -221,12 +221,31 @@ try:
         tab.aliyun.login = orig_login
         tab.aliyun.send_login_sms = orig_send
         tab.aliyun.verify_login_sms = orig_verify
+
+    # v2.6：设备正在拉取时，手动按钮不应提示“已提交”，而是明确提示正在拉取
+    orig_trigger_all = tab.aliyun.trigger_now
+    orig_trigger_device = tab.aliyun.trigger_device
+    tab.aliyun.trigger_now = lambda: False
+    tab.aliyun.trigger_device = lambda _key: False
+    try:
+        tab._on_trigger_all()
+        app.update()
+        assert tab.var_login_status.get() == "已有拉取任务在运行，请稍候", tab.var_login_status.get()
+        if tab.tree.get_children(""):
+            tab.tree.selection_set(tab.tree.get_children("")[0])
+        tab._on_trigger_selected()
+        app.update()
+        assert tab.var_login_status.get() == "该设备正在拉取中，请稍候", tab.var_login_status.get()
+    finally:
+        tab.aliyun.trigger_now = orig_trigger_all
+        tab.aliyun.trigger_device = orig_trigger_device
     print("tab:", tabs)
     print("tree:", tab.tree.item(kids[0], "values"))
     print("projects:", [p.get("name") for p in app.project_store.projects])
     print("SMOKE v21 login dialog OK")
     print("SMOKE v22 sms login dialog OK")
     print("SMOKE v23 login persistence OK")
+    print("SMOKE v26 manual pull busy guard OK")
 finally:
     work.cloud.AliyunCollector.has_saved_session = orig_has_saved
     work.cloud.AliyunCollector.check_login = orig_check_login
