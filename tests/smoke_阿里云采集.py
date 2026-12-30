@@ -239,6 +239,113 @@ try:
     finally:
         tab.aliyun.trigger_now = orig_trigger_all
         tab.aliyun.trigger_device = orig_trigger_device
+
+    # v2.7：区域/并发/限速/周期/回溯/设备周期回溯改为选择框
+    assert isinstance(tab.cb_region, ttk.Combobox), type(tab.cb_region)
+    assert str(tab.cb_region.cget("state")) == "readonly", tab.cb_region.cget("state")
+    assert any("华东2（上海）" in str(v) for v in tab.cb_region.cget("values")), \
+        tab.cb_region.cget("values")
+    for name in ("cb_conc", "cb_rps", "cb_g_interval", "cb_g_lookback"):
+        cb = getattr(tab, name)
+        assert isinstance(cb, ttk.Combobox), (name, type(cb))
+        assert str(cb.cget("state")) == "readonly", (name, cb.cget("state"))
+    tab.var_region.set("华东2（上海）")
+    assert tab._build_config()["region_id"] == "cn-shanghai", tab._build_config()
+
+    dev_dlg = work.CloudDeviceDialog(tab, None, {"interval_sec": 300, "lookback_min": 15})
+    app.update()
+    try:
+        assert isinstance(dev_dlg.ent_interval, ttk.Combobox), type(dev_dlg.ent_interval)
+        assert isinstance(dev_dlg.ent_lookback, ttk.Combobox), type(dev_dlg.ent_lookback)
+        assert "900" in [str(v) for v in dev_dlg.ent_interval.cget("values")]
+        assert "60" in [str(v) for v in dev_dlg.ent_lookback.cget("values")]
+    finally:
+        dev_dlg.destroy()
+        app.update()
+
+    # v2.7：账号密码加密保存后，再次打开登录框应自动提交到短信验证码阶段
+    try:
+        tab.aliyun.clear_login_credentials()
+    except Exception:
+        pass
+    assert tab.aliyun.save_login_credentials(
+        "saved@example.onaliyun.com", "saved-secret", "ram")
+    assert tab.aliyun.has_saved_login()
+    orig_login2 = tab.aliyun.login
+    orig_send2 = tab.aliyun.send_login_sms
+    orig_verify2 = tab.aliyun.verify_login_sms
+    auto_seen = []
+    def _fake_saved_login(username, password, account_type="ram"):
+        auto_seen.append((username, password, account_type))
+        return {"ok": False, "sms_required": True, "href": "https://signin.aliyun.com/x/login.htm"}
+    def _fake_noop():
+        raise AssertionError("未到验证码阶段不应发送短信")
+    tab.aliyun.login = _fake_saved_login
+    tab.aliyun.send_login_sms = _fake_noop
+    tab.aliyun.verify_login_sms = _fake_noop
+    try:
+        tab._on_open_login()
+        app.update()
+        deadline = time.time() + 4.0
+        while (time.time() < deadline
+               and tab.var_login_status.get() != "需要手机短信验证码"):
+            app.update()
+            time.sleep(0.02)
+        app.update()
+        assert auto_seen == [("saved@example.onaliyun.com", "saved-secret", "ram")], auto_seen
+        assert tab.var_login_status.get() == "需要手机短信验证码", tab.var_login_status.get()
+        dlg4 = tab._login_dialog
+        assert dlg4 is not None and dlg4.winfo_exists()
+        entries = [w for w in _walk_all(dlg4) if w.winfo_class() == "Entry"]
+        assert len(entries) >= 3 and entries[0].get() == "saved@example.onaliyun.com"
+        assert entries[2].winfo_ismapped(), "自动登录后应显示短信验证码输入框"
+        save_cb = next(w for w in _walk_all(dlg4) if w.winfo_class() == "TCheckbutton"
+                       and "加密保存账号密码" in str(w.cget("text")))
+        assert save_cb.instate(["selected"]), "已保存凭据时复选框应勾选"
+        clear_btn = next(w for w in _walk_all(dlg4)
+                         if isinstance(w, (tk.Button, ttk.Button))
+                         and str(w.cget("text")) == "清除已保存")
+        assert "disabled" in clear_btn.state(), "验证码阶段清除按钮应禁用"
+        cancel4 = next(w for w in _walk_all(dlg4)
+                       if isinstance(w, (tk.Button, ttk.Button))
+                       and str(w.cget("text")) == "取消")
+        cancel4.invoke()
+        app.update()
+        assert getattr(tab, "_login_dialog", None) is None
+        assert tab.aliyun.has_saved_login(), "取消登录不应删除已保存的账号密码"
+
+        # 再次打开，立即点“清除已保存”，自动提交应被取消且凭据删除
+        before_seen = len(auto_seen)
+        tab._on_open_login()
+        dlg5 = tab._login_dialog
+        assert dlg5 is not None and dlg5.winfo_exists()
+        clear5 = next(w for w in _walk_all(dlg5)
+                      if isinstance(w, (tk.Button, ttk.Button))
+                      and str(w.cget("text")) == "清除已保存")
+        clear5.invoke()
+        deadline = time.time() + 0.6
+        while time.time() < deadline:
+            app.update()
+            time.sleep(0.02)
+        assert len(auto_seen) == before_seen, auto_seen
+        assert not tab.aliyun.has_saved_login(), "清除后不应再保留加密凭据"
+        assert tab.var_login_status.get() == "已清除本机保存的账号密码", \
+            tab.var_login_status.get()
+        cancel5 = next(w for w in _walk_all(dlg5)
+                       if isinstance(w, (tk.Button, ttk.Button))
+                       and str(w.cget("text")) == "取消")
+        cancel5.invoke()
+        app.update()
+        assert getattr(tab, "_login_dialog", None) is None
+    finally:
+        tab.aliyun.login = orig_login2
+        tab.aliyun.send_login_sms = orig_send2
+        tab.aliyun.verify_login_sms = orig_verify2
+        try:
+            tab.aliyun.clear_login_credentials()
+        except Exception:
+            pass
+
     print("tab:", tabs)
     print("tree:", tab.tree.item(kids[0], "values"))
     print("projects:", [p.get("name") for p in app.project_store.projects])
@@ -246,6 +353,7 @@ try:
     print("SMOKE v22 sms login dialog OK")
     print("SMOKE v23 login persistence OK")
     print("SMOKE v26 manual pull busy guard OK")
+    print("SMOKE v27 cloud combobox and saved-login OK")
 finally:
     work.cloud.AliyunCollector.has_saved_session = orig_has_saved
     work.cloud.AliyunCollector.check_login = orig_check_login

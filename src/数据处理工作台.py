@@ -32,7 +32,63 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.6 · 2026-12-30"
+APP_VERSION = "v2.7 · 2026-12-30"
+
+# 常用选项（选择框；旧配置里列表外的值也会自动补进候选项并保留）
+BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400",
+                "57600", "115200", "230400"]
+ALIYUN_REGION_CHOICES = [
+    ("cn-shanghai", "华东2（上海）"),
+    ("cn-hangzhou", "华东1（杭州）"),
+    ("cn-beijing", "华北2（北京）"),
+    ("cn-shenzhen", "华南1（深圳）"),
+    ("cn-qingdao", "华北1（青岛）"),
+    ("cn-zhangjiakou", "华北3（张家口）"),
+    ("cn-huhehaote", "华北5（呼和浩特）"),
+    ("cn-chengdu", "西南1（成都）"),
+    ("cn-hongkong", "中国香港"),
+    ("ap-southeast-1", "新加坡"),
+    ("ap-southeast-2", "澳大利亚（悉尼）"),
+    ("ap-northeast-1", "日本（东京）"),
+    ("us-west-1", "美国（硅谷）"),
+    ("us-east-1", "美国（弗吉尼亚）"),
+    ("eu-central-1", "德国（法兰克福）"),
+    ("eu-west-1", "英国（伦敦）"),
+]
+
+
+def _region_display(code: str) -> str:
+    code = str(code or "").strip() or "cn-shanghai"
+    for item_code, label in ALIYUN_REGION_CHOICES:
+        if item_code == code:
+            return f"{item_code} · {label}"
+    return code
+
+
+def _region_code(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return "cn-shanghai"
+    if " · " in raw:
+        raw = raw.split(" · ", 1)[0].strip() or raw
+    for item_code, label in ALIYUN_REGION_CHOICES:
+        if raw == item_code or raw == label or raw.endswith(label):
+            return item_code
+    return raw
+
+
+def _set_combo_value(cb: ttk.Combobox, values: list[str], value: object) -> None:
+    """给只读 Combobox 填入候选项并选中 value；列表外的值保留在候选项最前面。"""
+    opts: list[str] = []
+    for item in values:
+        s = str(item)
+        if s not in opts:
+            opts.append(s)
+    chosen = str(value if value is not None else "").strip()
+    if chosen and chosen not in opts:
+        opts.insert(0, chosen)
+    cb.configure(values=opts)
+    cb.set(chosen)
 
 import pandas as pd  # noqa: E402
 
@@ -770,7 +826,9 @@ class MonitorTab(ttk.Frame):
         ttk.Button(bar, text="刷新", width=5, command=self.list_ports).pack(side="left", padx=4)
 
         lab("波特率").pack(side="left", padx=(10, 4))
-        ttk.Entry(bar, textvariable=self.var_baud, width=8).pack(side="left")
+        self.cb_baud = ttk.Combobox(bar, textvariable=self.var_baud,
+                                    values=BAUD_OPTIONS, width=8)
+        self.cb_baud.pack(side="left")
 
         lab("窗口").pack(side="left", padx=(10, 4))
         self.cb_win = ttk.Combobox(bar, textvariable=self.var_win,
@@ -5203,6 +5261,19 @@ class TimerDialog(tk.Toplevel):
 
     ACC_OPTIONS = {f"{code:04X} · {hz:g} Hz": code
                    for code, hz in ep.ACC_FREQ_TABLE.items()}
+    START_MODE_CLOCK = "指定时间点"
+    START_MODE_OFFSET = "多少分钟后"
+
+    @staticmethod
+    def _make_date_options(days: int = 60) -> list[str]:
+        today = dt.date.today()
+        weeks = "一二三四五六日"
+        out: list[str] = []
+        for i in range(days):
+            d = today + dt.timedelta(days=i)
+            suffix = "（今天）" if i == 0 else ("（明天）" if i == 1 else "")
+            out.append(f"{d:%Y-%m-%d} 周{weeks[d.weekday()]}{suffix}")
+        return out
 
     def __init__(self, master, monitor_tab: "MonitorTab") -> None:
         super().__init__(master)
@@ -5232,6 +5303,13 @@ class TimerDialog(tk.Toplevel):
         self.var_offset = tk.StringVar(value="2")
         self.var_count = tk.StringVar(value="1")
         self.var_mode = tk.StringVar(value="")
+        default_start = (dt.datetime.now().replace(microsecond=0)
+                         + dt.timedelta(minutes=1)).replace(second=0)
+        self.var_start_mode = tk.StringVar(value=self.START_MODE_CLOCK)
+        self.var_date = tk.StringVar(value=default_start.strftime("%Y-%m-%d"))
+        self.var_hour = tk.StringVar(value=f"{default_start.hour:02d}")
+        self.var_min = tk.StringVar(value=f"{default_start.minute:02d}")
+        self.var_sec = tk.StringVar(value=f"{default_start.second:02d}")
         special = self.sensor in ep.TIMER_SPECIAL_TYPES
         if special and self.sensor == 0x05:
             self.var_freq = tk.StringVar(value=next(iter(self.ACC_OPTIONS)))
@@ -5267,15 +5345,51 @@ class TimerDialog(tk.Toplevel):
                        bg=BG, activebackground=BG, selectcolor=BG, font=UI,
                        command=self._update_preview).pack(side="left", padx=(14, 0))
 
-        # 开始时间：设定时钟后 N 分钟开始
+        # 开始时间：指定具体日期时间，或兼容原来的“对时后 N 分钟”
         tk.Label(wrap, text="开始时间", bg=BG, fg=SUB, font=UI).grid(
             row=3, column=0, sticky="w", pady=4)
         tf = tk.Frame(wrap, bg=BG)
         tf.grid(row=3, column=1, columnspan=3, sticky="w")
-        tk.Label(tf, text="先对时（0x2C，用电脑当前时间），再等", bg=BG, fg=SUB,
-                 font=UI).pack(side="left")
-        ttk.Entry(tf, textvariable=self.var_offset, width=5).pack(side="left", padx=4)
-        tk.Label(tf, text="分钟后开始第一次采集", bg=BG, fg=SUB, font=UI).pack(side="left")
+        top_line = tk.Frame(tf, bg=BG)
+        top_line.pack(anchor="w")
+        tk.Label(top_line, text="先对时（0x2C，用电脑当前时间）；开始方式",
+                 bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.cb_start_mode = ttk.Combobox(
+            top_line, textvariable=self.var_start_mode,
+            values=[self.START_MODE_CLOCK, self.START_MODE_OFFSET],
+            width=11, state="readonly")
+        self.cb_start_mode.pack(side="left", padx=(5, 0))
+        self.cb_start_mode.bind("<<ComboboxSelected>>", self._on_start_mode_changed)
+        self.clock_panel = tk.Frame(tf, bg=BG)
+        self.offset_panel = tk.Frame(tf, bg=BG)
+        tk.Label(self.clock_panel, text="日期", bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.cb_date = ttk.Combobox(
+            self.clock_panel, textvariable=self.var_date,
+            values=self._make_date_options(), width=21, state="readonly")
+        self.cb_date.pack(side="left", padx=(4, 8))
+        tk.Label(self.clock_panel, text="时间", bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.cb_hour = ttk.Combobox(
+            self.clock_panel, textvariable=self.var_hour,
+            values=[f"{i:02d}" for i in range(24)], width=3, state="readonly")
+        self.cb_hour.pack(side="left", padx=(4, 1))
+        tk.Label(self.clock_panel, text=":", bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.cb_min = ttk.Combobox(
+            self.clock_panel, textvariable=self.var_min,
+            values=[f"{i:02d}" for i in range(60)], width=3, state="readonly")
+        self.cb_min.pack(side="left", padx=(1, 1))
+        tk.Label(self.clock_panel, text=":", bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.cb_sec = ttk.Combobox(
+            self.clock_panel, textvariable=self.var_sec,
+            values=[f"{i:02d}" for i in range(60)], width=3, state="readonly")
+        self.cb_sec.pack(side="left", padx=(1, 6))
+        tk.Label(self.clock_panel, text="时:分:秒，到点开始第一次采集",
+                 bg=BG, fg=SUB, font=UI).pack(side="left")
+        tk.Label(self.offset_panel, text="再等", bg=BG, fg=SUB, font=UI).pack(side="left")
+        ttk.Combobox(self.offset_panel, textvariable=self.var_offset,
+                     values=["1", "2", "5", "10", "15", "30", "60"], width=5
+                     ).pack(side="left", padx=4)
+        tk.Label(self.offset_panel, text="分钟后开始第一次采集",
+                 bg=BG, fg=SUB, font=UI).pack(side="left")
 
         # 定时间隔
         tk.Label(wrap, text="定时间隔", bg=BG, fg=SUB, font=UI).grid(
@@ -5283,7 +5397,9 @@ class TimerDialog(tk.Toplevel):
         rf = tk.Frame(wrap, bg=BG)
         rf.grid(row=4, column=1, columnspan=3, sticky="w")
         tk.Label(rf, text="每", bg=BG, fg=SUB, font=UI).pack(side="left")
-        ttk.Entry(rf, textvariable=self.var_n, width=5).pack(side="left", padx=4)
+        ttk.Combobox(rf, textvariable=self.var_n,
+                     values=["1", "2", "5", "10", "15", "30", "60"], width=5
+                     ).pack(side="left", padx=4)
         ttk.Combobox(rf, textvariable=self.var_unit, values=["分钟", "小时"],
                      width=6, state="readonly").pack(side="left", padx=(0, 4))
         tk.Label(rf, text="采集一次（RPT=0x1C/0x18）", bg=BG, fg=SUB, font=UI).pack(side="left")
@@ -5309,7 +5425,9 @@ class TimerDialog(tk.Toplevel):
                 row=row, column=0, sticky="w", pady=4)
             cf = tk.Frame(wrap, bg=BG)
             cf.grid(row=row, column=1, columnspan=3, sticky="w")
-            ttk.Entry(cf, textvariable=self.var_count, width=10).pack(side="left")
+            ttk.Combobox(cf, textvariable=self.var_count,
+                         values=["1", "2", "3", "5", "10", "20", "50", "100"],
+                         width=10).pack(side="left")
             tk.Label(cf, text=" 次（CJCH/CJCM/CJCL 三字节）", bg=BG, fg=SUB,
                      font=UI).pack(side="left")
         else:
@@ -5317,7 +5435,9 @@ class TimerDialog(tk.Toplevel):
                 row=row, column=0, sticky="w", pady=4)
             cf = tk.Frame(wrap, bg=BG)
             cf.grid(row=row, column=1, columnspan=3, sticky="w")
-            ttk.Entry(cf, textvariable=self.var_count, width=10).pack(side="left")
+            ttk.Combobox(cf, textvariable=self.var_count,
+                         values=["1", "2", "3", "5", "10", "20", "50", "100"],
+                         width=10).pack(side="left")
             tk.Label(cf, text=" 次；每次采 3 条，共 3×C 条", bg=BG, fg=SUB,
                      font=UI).pack(side="left")
 
@@ -5346,7 +5466,9 @@ class TimerDialog(tk.Toplevel):
                      row=row + 4, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         for v in (self.var_return, self.var_save, self.var_n, self.var_unit,
-                  self.var_offset, self.var_count, self.var_freq):
+                  self.var_offset, self.var_count, self.var_freq,
+                  self.var_start_mode, self.var_date, self.var_hour,
+                  self.var_min, self.var_sec):
             try:
                 v.trace_add("write", lambda *_a: self._update_preview())
             except Exception:                       # noqa: BLE001
@@ -5356,18 +5478,44 @@ class TimerDialog(tk.Toplevel):
         x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
         y = master.winfo_rooty() + 80
         self.geometry(f"+{x}+{y}")
+        self._sync_date_choices()
+        self._update_preview()
+        self._on_start_mode_changed()
+
+    def _sync_date_choices(self) -> None:
+        cb = getattr(self, "cb_date", None)
+        if cb is None:
+            return
+        try:
+            _set_combo_value(cb, self._make_date_options(), self.var_date.get())
+        except Exception:                           # noqa: BLE001
+            pass
+
+    def _on_start_mode_changed(self, *_args) -> None:
+        if not hasattr(self, "clock_panel") or not hasattr(self, "offset_panel"):
+            return
+        try:
+            self.clock_panel.pack_forget()
+            self.offset_panel.pack_forget()
+            if self.var_start_mode.get() == self.START_MODE_OFFSET:
+                self.offset_panel.pack(anchor="w", pady=(2, 0))
+            else:
+                self.clock_panel.pack(anchor="w", pady=(2, 0))
+        except Exception:                           # noqa: BLE001
+            pass
         self._update_preview()
 
     # ---------------------------------------------------------------- 参数
     def _make_frames(self):
         try:
             n = int(self.var_n.get())
-            offset = int(self.var_offset.get())
             count = int(self.var_count.get())
         except ValueError:
-            raise ValueError("间隔、开始分钟数、采集次数都要填整数")
-        if offset < 0:
-            raise ValueError("开始时间偏移不能为负数")
+            raise ValueError("间隔、采集次数都要填整数")
+        if n <= 0:
+            raise ValueError("定时间隔必须大于 0")
+        if count <= 0:
+            raise ValueError("采集次数必须大于 0")
         unit = self.var_unit.get()
         rpt = ep.TIMER_RPT_MINUTE if unit == "分钟" else ep.TIMER_RPT_HOUR
         mode = ep.timer_mode(self.var_return.get(), self.var_save.get())
@@ -5383,20 +5531,41 @@ class TimerDialog(tk.Toplevel):
                 except ValueError:
                     raise ValueError("风压采集间隔要填整数 ms")
         now = dt.datetime.now().replace(microsecond=0)
-        start = now + dt.timedelta(minutes=offset)
+        if self.var_start_mode.get() == self.START_MODE_OFFSET:
+            try:
+                offset = int(self.var_offset.get())
+            except ValueError:
+                raise ValueError("开始分钟数要填整数")
+            if offset < 0:
+                raise ValueError("开始时间偏移不能为负数")
+            start = now + dt.timedelta(minutes=offset)
+            start_label = f"对时后 {offset} 分钟"
+        else:
+            try:
+                date_text = (self.var_date.get() or "").strip().split()[0]
+                d = dt.datetime.strptime(date_text, "%Y-%m-%d").date()
+                hh = int(self.var_hour.get())
+                mm = int(self.var_min.get())
+                ss = int(self.var_sec.get())
+                start = dt.datetime(d.year, d.month, d.day, hh, mm, ss)
+            except (ValueError, IndexError):
+                raise ValueError("请选择具体的开始日期和时分秒")
+            if start <= now:
+                raise ValueError("指定开始时间必须晚于当前时间")
+            start_label = f"指定时间 {start:%Y-%m-%d %H:%M:%S}"
         params = ep.build_timer_params(self.sensor, start, rpt, n, mode, count, freq)
         bc = bool(self.monitor.var_broadcast.get())
         clock_frame = ep.set_clock(self.module, self.board, now,
                                    sensor_type=self.sensor, broadcast=bc)
         timer_frame = ep.build_command(self.module, self.board, 0x31, params,
                                        sensor_type=self.sensor, broadcast=bc)
-        return clock_frame, timer_frame, params, now, start, offset, unit
+        return clock_frame, timer_frame, params, now, start, start_label, unit
 
     def _update_preview(self) -> None:
         if not hasattr(self, "txt_preview"):
             return
         try:
-            clock_frame, timer_frame, params, now, start, offset, unit = self._make_frames()
+            clock_frame, timer_frame, params, now, start, start_label, unit = self._make_frames()
             mode = ep.timer_mode(self.var_return.get(), self.var_save.get())
             mode_txt = ep._MODE_TEXT.get(mode, "不保存不返回")
             self.var_mode.set(f"采集模式 M=0x{mode:02X} → {mode_txt}")
@@ -5404,7 +5573,7 @@ class TimerDialog(tk.Toplevel):
             text = (
                 f"{'广播模式：ID=FFFFFFFFFFFFFF，RFM=FFFFCH' if self.monitor.var_broadcast.get() else ''}\n"
                 f"对时时间（0x2C）：{now:%Y-%m-%d %H:%M:%S}\n"
-                f"定时开始（0x31）：{start:%Y-%m-%d %H:%M:%S}（对时后 {offset} 分钟）\n"
+                f"定时开始（0x31）：{start:%Y-%m-%d %H:%M:%S}（{start_label}）\n"
                 f"定时间隔：每 {self.var_n.get()} {unit}；{expl}\n\n"
                 f"0x2C 对时帧（{len(clock_frame)} 字节）：\n"
                 f"  {clock_frame.hex(' ').upper()}\n"
@@ -5421,7 +5590,7 @@ class TimerDialog(tk.Toplevel):
 
     def send(self) -> None:
         try:
-            clock_frame, timer_frame, params, now, start, offset, unit = self._make_frames()
+            clock_frame, timer_frame, params, now, start, start_label, unit = self._make_frames()
         except ValueError as exc:
             messagebox.showwarning("参数有误", str(exc), parent=self)
             return
@@ -5448,7 +5617,7 @@ class TimerDialog(tk.Toplevel):
                 self.var_status.set(f"已发送：对时 {now:%H:%M:%S}，"
                                     f"定时开始 {start:%Y-%m-%d %H:%M:%S}，"
                                     f"模式 0x{mode:02X}")
-                self._save_timer_cfg(params, mode)
+                self._save_timer_cfg(params, mode, start)
                 try:
                     self.monitor.app.log_event(
                         "INFO", "serial", "timer.set",
@@ -5478,6 +5647,23 @@ class TimerDialog(tk.Toplevel):
                 self.var_offset.set(str(cfg["offset"]))
             if cfg.get("count"):
                 self.var_count.set(str(cfg["count"]))
+            mode = str(cfg.get("start_mode") or self.START_MODE_CLOCK)
+            if mode not in (self.START_MODE_CLOCK, self.START_MODE_OFFSET):
+                mode = self.START_MODE_CLOCK
+            self.var_start_mode.set(mode)
+            start_time = str(cfg.get("start_time") or "").strip()
+            if start_time:
+                try:
+                    st = dt.datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S")
+                    if st <= dt.datetime.now().replace(microsecond=0):
+                        st = (dt.datetime.now().replace(microsecond=0)
+                              + dt.timedelta(minutes=1)).replace(second=0)
+                    self.var_date.set(st.strftime("%Y-%m-%d"))
+                    self.var_hour.set(f"{st.hour:02d}")
+                    self.var_min.set(f"{st.minute:02d}")
+                    self.var_sec.set(f"{st.second:02d}")
+                except Exception:                   # noqa: BLE001
+                    pass
             freq = str(cfg.get("freq") or "")
             if self.sensor in ep.TIMER_SPECIAL_TYPES and freq:
                 self.var_freq.set(freq)
@@ -5487,14 +5673,19 @@ class TimerDialog(tk.Toplevel):
         except Exception:                          # noqa: BLE001
             pass
 
-    def _save_timer_cfg(self, params: bytes, mode: int) -> None:
+    def _save_timer_cfg(self, params: bytes, mode: int,
+                        start: dt.datetime | None = None) -> None:
         cfg = dict(dk.DEFAULT_TIMER_CFG)
+        start = start or (dt.datetime.now().replace(microsecond=0)
+                          + dt.timedelta(minutes=1)).replace(second=0)
         cfg.update({
             "sensor": f"{self.sensor:02X}" if self.sensor else "",
             "return": bool(mode & 0x01), "save": bool(mode & 0x02),
             "n": self.var_n.get(), "unit": self.var_unit.get(),
             "offset": self.var_offset.get(), "count": self.var_count.get(),
             "freq": self.var_freq.get() if self.sensor in ep.TIMER_SPECIAL_TYPES else "",
+            "start_mode": self.var_start_mode.get(),
+            "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
             "sent_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
         try:
@@ -5582,8 +5773,9 @@ class TestDialog(tk.Toplevel):
         tk.Label(row_cfg, text="秒/步", bg=BG, fg=SUB, font=UI).pack(side="left", padx=2)
         tk.Label(row_cfg, text="发送间隔", bg=BG, fg=INK, font=UI).pack(
             side="left", padx=(16, 0))
-        tk.Entry(row_cfg, textvariable=self.var_interval, width=7).pack(
-            side="left", padx=(4, 0))
+        ttk.Combobox(row_cfg, textvariable=self.var_interval,
+                     values=["0", "50", "100", "150", "200", "300", "500", "1000"],
+                     width=7).pack(side="left", padx=(4, 0))
         tk.Label(row_cfg, text="ms（两条指令之间，0=紧接着发）", bg=BG, fg=SUB,
                  font=UI).pack(side="left", padx=2)
         tk.Checkbutton(row_cfg, text="广播模式", variable=self.var_broadcast,
@@ -8201,16 +8393,31 @@ class CloudDeviceDialog(tk.Toplevel):
             ent.grid(row=row, column=1, sticky="w", padx=(0, 12), pady=5)
             return ent
 
+        def add_combo(row: int, label: str, value, values: list[str],
+                      width: int = 12) -> ttk.Combobox:
+            tk.Label(box, text=label, bg=CARD, fg=INK, font=UI, anchor="e", width=15
+                     ).grid(row=row, column=0, sticky="e", padx=(8, 6), pady=5)
+            cb = ttk.Combobox(box, width=width, font=UI)
+            _set_combo_value(cb, values, value)
+            cb.grid(row=row, column=1, sticky="w", padx=(0, 12), pady=5)
+            return cb
+
         self.ent_device = add_row(0, "设备号（DeviceName）", initial.get("device", ""), 38)
         self.ent_pk = add_row(1, "产品 ProductKey", initial.get("product_key", ""), 38)
         self.ent_pname = add_row(2, "产品名称（备注）", initial.get("product_name", ""), 38)
-        self.ent_interval = add_row(3, "拉取周期（秒）", initial.get("interval_sec", 300), 12)
-        self.ent_lookback = add_row(4, "回溯窗口（分钟）", initial.get("lookback_min", 15), 12)
+        self.ent_interval = add_combo(
+            3, "拉取周期（秒）", initial.get("interval_sec", 300),
+            ["5", "10", "15", "30", "60", "120", "300", "600", "900",
+             "1800", "3600", "7200"], 12)
+        self.ent_lookback = add_combo(
+            4, "回溯窗口（分钟）", initial.get("lookback_min", 15),
+            ["1", "5", "10", "15", "30", "60", "120", "240", "360",
+             "720", "1440"], 12)
 
         self.var_enabled = tk.BooleanVar(value=bool(initial.get("enabled", True)))
         ttk.Checkbutton(box, text="启用这台设备", variable=self.var_enabled
                         ).grid(row=5, column=1, sticky="w", padx=2, pady=(4, 8))
-        tk.Label(box, text="设备号会自动转为小写；周期 5–86400 秒，回溯 1–1440 分钟。\n"
+        tk.Label(box, text="设备号区分大小写（按阿里云实际 DeviceName 填写）；周期 5–86400 秒，回溯 1–1440 分钟。\n"
                            "拉取窗口：最近 N 分钟，按 MessageId 去重，重复点立即拉取不会重复入库。",
                  bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8), justify="left"
                  ).grid(row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 6))
@@ -8292,7 +8499,7 @@ class CloudTab(ttk.Frame):
     def _build_ui(self) -> None:
         style = self.app
         cfg_frame = tk.LabelFrame(
-            self, text="连接与全局参数（账号密码在软件内输入，后台无界面登录；不保存密码/令牌）",
+            self, text="连接与全局参数（账号密码可在本机加密保存；后台无界面登录，支持手机短信验证）",
             bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=5)
         cfg_frame.pack(fill="x")
 
@@ -8303,6 +8510,15 @@ class CloudTab(ttk.Frame):
                            relief="solid", bd=1, bg="white")
             ent.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=3)
             return ent
+
+        def combo(row: int, col: int, label: str, var: tk.StringVar,
+                  values: list[str], width: int = 10) -> ttk.Combobox:
+            tk.Label(cfg_frame, text=label, bg=BG, fg=INK, font=UI
+                     ).grid(row=row, column=col, sticky="e", padx=(4, 3), pady=3)
+            cb = ttk.Combobox(cfg_frame, textvariable=var, values=values,
+                              width=width, state="readonly")
+            cb.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=3)
+            return cb
 
         self.var_instance = tk.StringVar()
         self.var_region = tk.StringVar()
@@ -8320,15 +8536,25 @@ class CloudTab(ttk.Frame):
             saved_session = self.aliyun.has_saved_session()
         except Exception:
             saved_session = False
-        self.var_login_status = tk.StringVar(
-            value=("已保存上次登录态，打开本页会自动恢复，无需重复输入账号密码"
-                   if saved_session else "未检测登录；首次使用请点击「账号密码登录」"))
+        try:
+            saved_login = self.aliyun.has_saved_login()
+        except Exception:
+            saved_login = False
+        if saved_session:
+            login_hint = "已保存上次登录态，打开本页会自动恢复，无需重复输入账号密码"
+        elif saved_login:
+            login_hint = "已在本机加密保存账号密码，点击「账号密码登录」将自动登录到验证码步骤"
+        else:
+            login_hint = "未检测登录；首次使用请点击「账号密码登录」"
+        self.var_login_status = tk.StringVar(value=login_hint)
         self.var_running = tk.StringVar(value="定时采集：未启动")
 
         entry(0, 0, "实例 ID", self.var_instance, 20)
         entry(0, 2, "产品 ProductKey", self.var_product_key, 16)
         entry(0, 4, "产品名称（备注）", self.var_product_name, 16)
-        entry(0, 6, "区域", self.var_region, 10)
+        self.cb_region = combo(
+            0, 6, "区域", self.var_region,
+            [_region_display(code) for code, _label in ALIYUN_REGION_CHOICES], 20)
 
         entry(1, 0, "Chrome 路径", self.var_chrome, 34)
         ttk.Button(cfg_frame, text="浏览…", command=self._browse_chrome
@@ -8338,10 +8564,16 @@ class CloudTab(ttk.Frame):
                    ).grid(row=1, column=3, sticky="w", padx=(0, 8), pady=3)
 
         entry(2, 0, "调试端口", self.var_port, 5)
-        entry(2, 2, "并发", self.var_conc, 4)
-        entry(2, 4, "限速(次/秒)", self.var_rps, 4)
-        entry(2, 6, "默认周期(秒)", self.var_g_interval, 6)
-        entry(2, 8, "默认回溯(分钟)", self.var_g_lookback, 5)
+        self.cb_conc = combo(2, 2, "并发", self.var_conc,
+                             ["1", "2", "3", "4", "5", "6", "7", "8"], 4)
+        self.cb_rps = combo(2, 4, "限速(次/秒)", self.var_rps,
+                            ["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"], 5)
+        self.cb_g_interval = combo(
+            2, 6, "默认周期(秒)", self.var_g_interval,
+            ["60", "120", "300", "600", "900", "1800", "3600"], 7)
+        self.cb_g_lookback = combo(
+            2, 8, "默认回溯(分钟)", self.var_g_lookback,
+            ["5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"], 7)
 
         row3 = tk.Frame(cfg_frame, bg=BG)
         row3.grid(row=3, column=0, columnspan=10, sticky="ew", pady=(3, 0))
@@ -8420,7 +8652,7 @@ class CloudTab(ttk.Frame):
     def _load_vars(self) -> None:
         cfg = self.aliyun.config
         self.var_instance.set(cfg.get("instance_id", ""))
-        self.var_region.set(cfg.get("region_id", "cn-shanghai"))
+        self.var_region.set(_region_display(cfg.get("region_id", "cn-shanghai")))
         self.var_product_key.set(cfg.get("product_key", ""))
         self.var_product_name.set(cfg.get("product_name", ""))
         self.var_chrome.set(cfg.get("chrome_path", ""))
@@ -8432,6 +8664,19 @@ class CloudTab(ttk.Frame):
         self.var_g_lookback.set(str(cfg.get("lookback_min", 15)))
         self.var_auto.set(bool(cfg.get("auto_start", False)))
         self.var_running.set("定时采集：运行中" if self.aliyun.is_running() else "定时采集：未启动")
+        for cb, var, vals in (
+                (self.cb_region, self.var_region,
+                 [_region_display(code) for code, _l in ALIYUN_REGION_CHOICES]),
+                (self.cb_conc, self.var_conc, ["1", "2", "3", "4", "5", "6", "7", "8"]),
+                (self.cb_rps, self.var_rps, ["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"]),
+                (self.cb_g_interval, self.var_g_interval,
+                 ["60", "120", "300", "600", "900", "1800", "3600"]),
+                (self.cb_g_lookback, self.var_g_lookback,
+                 ["5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"])):
+            try:
+                _set_combo_value(cb, vals, var.get())
+            except Exception:                      # noqa: BLE001
+                pass
 
     @staticmethod
     def _int_var(var: tk.StringVar, default: int) -> int:
@@ -8451,7 +8696,7 @@ class CloudTab(ttk.Frame):
         cfg = self.aliyun.snapshot()["config"]
         cfg.update({
             "instance_id": self.var_instance.get().strip(),
-            "region_id": self.var_region.get().strip() or "cn-shanghai",
+            "region_id": _region_code(self.var_region.get()),
             "product_key": self.var_product_key.get().strip(),
             "product_name": self.var_product_name.get().strip(),
             "chrome_path": self.var_chrome.get().strip(),
@@ -8632,12 +8877,26 @@ class CloudTab(ttk.Frame):
         except Exception:
             pass
 
-        user_var = tk.StringVar()
-        pwd_var = tk.StringVar()
+        saved_login: dict | None = None
+        try:
+            saved_login = self.aliyun.load_login_credentials()
+        except Exception:                          # noqa: BLE001
+            saved_login = None
+        saved_login = saved_login if isinstance(saved_login, dict) else None
+        saved_kind = str((saved_login or {}).get("account_type") or "ram").strip().lower()
+        if saved_kind not in ("ram", "main"):
+            saved_kind = "ram"
+        user_var = tk.StringVar(value=str((saved_login or {}).get("username") or ""))
+        pwd_var = tk.StringVar(value=str((saved_login or {}).get("password") or ""))
         sms_var = tk.StringVar()
-        kind_var = tk.StringVar(value="ram")
-        status_var = tk.StringVar(value="请输入账号和密码。登录在后台无界面完成，不会打开浏览器。")
-        state = {"busy": False, "closed": False, "sms": False}
+        kind_var = tk.StringVar(value=saved_kind)
+        save_var = tk.BooleanVar(value=bool(saved_login))
+        auto_login_after: list[str | None] = [None]
+        status_var = tk.StringVar(
+            value=("已读取本机加密保存的账号密码，正在自动登录…" if saved_login
+                   else "请输入账号和密码。登录在后台无界面完成，不会打开浏览器。"))
+        state = {"busy": False, "closed": False, "sms": False,
+                 "has_saved": bool(saved_login)}
 
         def close_dialog() -> None:
             if state["closed"]:
@@ -8663,11 +8922,12 @@ class CloudTab(ttk.Frame):
                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
         tk.Label(
             dlg,
-            text="密码只用于本次登录，不保存到配置或日志。若账号登录后需要手机短信验证，"
+            text="密码不保存到配置或日志（勾选下方选项后仅在本机专用配置目录中用 Windows "
+                 "加密保存，下次自动登录到验证码步骤）。若账号登录后需要手机短信验证，"
                  "可在本窗口点击「发送验证码」并输入 6 位验证码；扫码、虚拟 MFA 或图形验证码"
                  "暂不支持。",
             bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8),
-            wraplength=500, justify="left",
+            wraplength=540, justify="left",
         ).pack(anchor="w", padx=18, pady=(0, 8))
 
         form = tk.Frame(dlg, bg=BG)
@@ -8707,6 +8967,17 @@ class CloudTab(ttk.Frame):
         btn_sms.pack(side="left")
         sms_row.grid_remove()
 
+        save_row = tk.Frame(form, bg=BG)
+        save_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        save_cb = ttk.Checkbutton(
+            save_row, text="在本机加密保存账号密码（下次自动登录到验证码步骤）",
+            variable=save_var)
+        save_cb.pack(side="left")
+        btn_clear_saved = ttk.Button(save_row, text="清除已保存",
+                                     command=lambda: clear_saved())
+        btn_clear_saved.pack(side="left", padx=(10, 0))
+        btn_clear_saved.configure(state="normal" if saved_login else "disabled")
+
         tk.Label(
             dlg,
             text="RAM 用户格式：用户名@默认域名 或 用户名@企业别名（例如 name@company.onaliyun.com）。",
@@ -8733,6 +9004,15 @@ class CloudTab(ttk.Frame):
             btn_cancel.configure(state=flag)
             if state["sms"]:
                 btn_sms.configure(state=flag)
+            try:
+                save_cb.configure(
+                    state="disabled" if (busy or state["sms"]) else "normal")
+                btn_clear_saved.configure(
+                    state="normal"
+                    if (not busy and not state["sms"] and state["has_saved"])
+                    else "disabled")
+            except Exception:                      # noqa: BLE001
+                pass
 
         def fit_dialog() -> None:
             try:
@@ -8754,6 +9034,36 @@ class CloudTab(ttk.Frame):
                 state["busy"] = False
                 status_var.set(text)
                 close_dialog()
+
+        def clear_saved() -> None:
+            if state["busy"] or state["closed"]:
+                return
+            aid = auto_login_after[0]
+            if aid is not None:
+                try:
+                    dlg.after_cancel(aid)
+                except Exception:                  # noqa: BLE001
+                    pass
+                auto_login_after[0] = None
+            try:
+                self.aliyun.clear_login_credentials()
+            except Exception as exc:               # noqa: BLE001
+                status_lbl.configure(fg="#B3261E")
+                status_var.set(f"清除已保存账号密码失败：{exc}")
+                return
+            state["has_saved"] = False
+            try:
+                save_var.set(False)
+                pwd_var.set("")
+            except Exception:                      # noqa: BLE001
+                pass
+            status_lbl.configure(fg=SUB)
+            status_var.set("已清除本机保存的账号密码。")
+            self.var_login_status.set("已清除本机保存的账号密码")
+            try:
+                btn_clear_saved.configure(state="disabled")
+            except Exception:                      # noqa: BLE001
+                pass
 
         def enter_sms_stage() -> None:
             if state["closed"]:
@@ -8824,6 +9134,7 @@ class CloudTab(ttk.Frame):
             username = user_var.get().strip()
             password = pwd_var.get()
             account_type = kind_var.get().strip() or "ram"
+            save_requested = bool(save_var.get())
             if not username:
                 status_lbl.configure(fg="#B3261E")
                 status_var.set("请输入阿里云账号。")
@@ -8860,6 +9171,16 @@ class CloudTab(ttk.Frame):
                     self._ui(failed)
                     return
 
+                try:
+                    if save_requested:
+                        state["has_saved"] = bool(
+                            self.aliyun.save_login_credentials(
+                                username, password, account_type))
+                    else:
+                        self.aliyun.clear_login_credentials()
+                        state["has_saved"] = False
+                except Exception:                  # noqa: BLE001
+                    pass
                 if (res or {}).get("sms_required"):
                     self._ui(enter_sms_stage)
                     return
@@ -8939,19 +9260,34 @@ class CloudTab(ttk.Frame):
             dlg.grab_set()
         except Exception:
             pass
-        dlg.after(100, user_ent.focus_set)
+        if saved_login:
+            auto_login_after[0] = dlg.after(280, submit)
+        else:
+            dlg.after(100, user_ent.focus_set)
 
     def _on_check_login(self, auto: bool = False) -> None:
         self.var_login_status.set("正在自动恢复上次登录…" if auto else "正在检测阿里云登录…")
 
         def task() -> None:
+            should_login = False
             try:
                 self.aliyun.check_login()
                 text = ("已自动恢复上次登录，无需重新输入账号密码" if auto
                         else "已登录，可以开始拉取")
             except Exception as exc:
                 text = f"未通过：{exc}"
-            self._ui(lambda: self.var_login_status.set(text))
+                if auto:
+                    try:
+                        should_login = self.aliyun.has_saved_login()
+                    except Exception:              # noqa: BLE001
+                        should_login = False
+
+            def apply() -> None:
+                self.var_login_status.set(text)
+                if should_login and getattr(self, "_login_dialog", None) is None:
+                    self._on_open_login()
+
+            self._ui(apply)
 
         threading.Thread(target=task, name="aliyun-check-login", daemon=True).start()
 
@@ -9114,18 +9450,28 @@ class CloudTab(ttk.Frame):
         if not self._shown_once:
             self._shown_once = True
             self._reload_projects_if_needed()
+            try:
+                has_saved_login = self.aliyun.has_saved_login()
+            except Exception:                      # noqa: BLE001
+                has_saved_login = False
             if bool(self.var_auto.get()) and not self.aliyun.is_running():
                 self._auto_started = True
                 try:
                     self.aliyun.start()
                 except Exception as exc:
                     self.var_login_status.set(f"自动启动失败：{exc}")
+                try:
+                    has_saved_session = self.aliyun.has_saved_session()
+                except Exception:
+                    has_saved_session = False
+                if has_saved_login or has_saved_session:
+                    self._on_check_login(auto=True)
             elif not self.aliyun.is_running():
                 try:
                     has_saved = self.aliyun.has_saved_session()
                 except Exception:
                     has_saved = False
-                if has_saved:
+                if has_saved_login or has_saved:
                     self._on_check_login(auto=True)
         self._refresh_tree()
         self._refresh_events()

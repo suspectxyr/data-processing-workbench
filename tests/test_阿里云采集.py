@@ -595,6 +595,101 @@ def main():
           (r_after_stop, len(calls), baseline, cc.snapshot()["inflight"]))
     cc.shutdown()
 
+    # 5.10) v2.7 本机加密保存账号密码、自动登录凭据与短信提示过滤
+    login_dir = tmp / "login_profile"
+    login_dir.mkdir()
+    check("no saved login initially",
+          not ac.has_saved_login(login_dir)
+          and ac.load_login_credentials(login_dir) is None)
+    login_user = "alice@example.onaliyun.com"
+    login_pwd = "Temporary-Secret-9876"
+    ok_save = ac.save_login_credentials(login_dir, login_user, login_pwd, "ram")
+    login_file = ac.login_file_path(login_dir)
+    raw_login = login_file.read_bytes() if login_file.is_file() else b""
+    check("save login credentials encrypted",
+          ok_save and login_file.is_file()
+          and login_user.encode("utf-8") not in raw_login
+          and login_pwd.encode("utf-8") not in raw_login
+          and len(raw_login) > 40,
+          (ok_save, login_file.name, len(raw_login)))
+    saved = ac.load_login_credentials(login_dir) or {}
+    check("load saved login credentials",
+          saved.get("username") == login_user
+          and saved.get("password") == login_pwd
+          and saved.get("account_type") == "ram"
+          and int(saved.get("saved_at") or 0) > 0,
+          {k: (v if k != "password" else "***") for k, v in saved.items()})
+    check("invalid login credentials rejected",
+          not ac.save_login_credentials(login_dir, "x@example.com", "pw", "other")
+          and (ac.load_login_credentials(login_dir) or {}).get("username") == login_user)
+    # 保存凭据仅保存在传入路径；通过收集器包装读写/清除
+    lc = ac.AliyunCollector(tmp / "app_login", gateway_factory=lambda _c: EmptyGw())
+    lc.config["profile_dir"] = str(login_dir)
+    check("collector saved-login wrappers",
+          lc.has_saved_login()
+          and (lc.load_login_credentials() or {}).get("username") == login_user)
+    check("collector clears saved login",
+          lc.clear_login_credentials() and not lc.has_saved_login()
+          and not login_file.exists())
+    login_file.write_bytes(b"corrupted-not-dpapi")
+    check("corrupted login file ignored",
+          ac.load_login_credentials(login_dir) is None
+          and not ac.has_saved_login(login_dir)
+          and ac.clear_login_credentials(login_dir)
+          and not login_file.exists())
+    check("sms benign hints filtered",
+          ac._is_benign_sms_hint("请输入验证码")
+          and ac._is_benign_sms_hint("验证码不能为空")
+          and ac._is_benign_sms_hint("验证码已发送到手机")
+          and not ac._is_benign_sms_hint("发送失败：网络异常")
+          and not ac._is_benign_sms_hint("操作过于频繁，请稍后重试"))
+
+    class HintSmsGw:
+        def __init__(self, fail_text=""):
+            self._lock = threading.RLock()
+            self._sms_frame_id = "frame-sms"
+            self.fail_text = fail_text
+            self.feedback_calls = 0
+
+        def _find_sms_frame(self, frame_ids=()):
+            return True
+
+        def _login_captcha_visible(self, frame_ids=()):
+            return False
+
+        def _js_click_sms_send(self):
+            return "send"
+
+        def _js_sms_send_feedback(self):
+            return "feedback"
+
+        def _eval_frame(self, frame_id, js, timeout=5.0):
+            if js == "send":
+                return '{"ok": true}'
+            self.feedback_calls += 1
+            if self.feedback_calls == 1:
+                return '{"toast": "", "text": ""}'
+            return '{"toast": "验证码已发送", "text": ""}'
+
+        def _login_error_text(self, frame_ids=()):
+            return self.fail_text
+
+        send_login_sms = ac.AliyunGateway.send_login_sms
+
+    hint_ok = HintSmsGw("请输入验证码")
+    res_hint_ok = hint_ok.send_login_sms()
+    hint_bad = HintSmsGw("网络异常，请稍后重试")
+    hint_err = ""
+    try:
+        hint_bad.send_login_sms()
+    except ac.CloudError as exc:
+        hint_err = str(exc)
+    check("sms send ignores benign validation text",
+          bool(res_hint_ok.get("ok")) and hint_ok.feedback_calls >= 2,
+          (res_hint_ok, hint_ok.feedback_calls))
+    check("sms send still raises real failure",
+          "发送验证码失败" in hint_err and "网络异常" in hint_err, hint_err)
+
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)
     check("config persisted devices", len(cfg3["devices"]) == 1

@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.6）。
+"""阿里云物联网平台日志拉取（v2.7）。
 
-通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态，**不保存**账号密码/令牌到配置；
+通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
+可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
+下次打开登录框自动提交并直接进入手机短信验证码阶段；不保存短信验证码；
 支持登录后手机短信验证码：软件内点击发送验证码并提交 6 位验证码完成登录。
+发送验证码时忽略“请输入验证码”等页面校验提示，仅在真实失败时报错。
 登录成功后将阿里云 Cookie（含会话 Cookie）用 Windows 当前用户的 DPAPI 加密保存，
 下次启动自动恢复，关闭工作台再打开无需重复登录。
 手动立即拉取与定时拉取按设备互斥，避免同一设备并发拉取造成 MessageId 主键冲突。
@@ -73,6 +76,160 @@ SESSION_FILE_NAME = "aliyun_session.dat"
 _SESSION_VERSION = 1
 _SESSION_ENTROPY = b"DataProcessingWorkbench.aliyun.session.v1"
 _SESSION_COOKIE_DOMAINS = ("aliyun.com", "aliyuncs.com", "alibabacloud.com", "onaliyun.com")
+LOGIN_FILE_NAME = "aliyun_login.dat"
+_LOGIN_VERSION = 1
+_LOGIN_ENTROPY = b"DataProcessingWorkbench.aliyun.login.v1"
+
+
+def login_file_path(profile_dir: str | Path) -> Path:
+    """保存阿里云账号密码的加密文件（位于专用 Chrome 配置目录）。"""
+    return Path(profile_dir) / LOGIN_FILE_NAME
+
+
+def save_login_credentials(profile_dir: str | Path, username: str,
+                           password: str, account_type: str = "ram") -> bool:
+    """在本机用当前 Windows 用户的 DPAPI 加密保存账号密码；失败返回 False。"""
+    username = str(username or "").strip()
+    password = str(password or "")
+    kind = str(account_type or "ram").strip().lower()
+    if not username or not password or kind not in ("ram", "main"):
+        return False
+    payload = json.dumps({
+        "version": _LOGIN_VERSION,
+        "saved_at": int(time.time()),
+        "username": username,
+        "password": password,
+        "account_type": kind,
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        blob = _dpapi_transform_login(payload, True)
+        path = login_file_path(profile_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def load_login_credentials(profile_dir: str | Path) -> dict | None:
+    """读取并解密本机保存的阿里云账号密码；缺失、损坏或格式不对返回 None。"""
+    path = login_file_path(profile_dir)
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(_dpapi_transform_login(path.read_bytes(), False).decode("utf-8"))
+        if int((data or {}).get("version") or 0) != _LOGIN_VERSION:
+            return None
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "")
+        kind = str(data.get("account_type") or "ram").strip().lower()
+        if not username or not password or kind not in ("ram", "main"):
+            return None
+        return {
+            "username": username,
+            "password": password,
+            "account_type": kind,
+            "saved_at": int(data.get("saved_at") or 0),
+        }
+    except Exception:
+        return None
+
+
+def has_saved_login(profile_dir: str | Path) -> bool:
+    return bool(load_login_credentials(profile_dir))
+
+
+def clear_login_credentials(profile_dir: str | Path) -> bool:
+    """删除本机保存的阿里云账号密码；文件不存在也算成功。"""
+    try:
+        path = login_file_path(profile_dir)
+        if path.exists():
+            path.unlink()
+        return True
+    except Exception:
+        return False
+
+
+def _dpapi_transform_login(data: bytes, protect: bool) -> bytes:
+    """账号密码文件使用独立熵做 DPAPI；失败抛出 CloudError。"""
+    if os.name != "nt":
+        raise CloudError("当前系统不支持用 Windows DPAPI 保存阿里云账号密码")
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.c_void_p)]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    blob_ptr = ctypes.POINTER(_DataBlob)
+    crypt32.CryptProtectData.argtypes = [
+        blob_ptr, ctypes.c_wchar_p, blob_ptr, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_uint32, blob_ptr,
+    ]
+    crypt32.CryptProtectData.restype = ctypes.c_int
+    crypt32.CryptUnprotectData.argtypes = [
+        blob_ptr, ctypes.POINTER(ctypes.c_wchar_p), blob_ptr, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_uint32, blob_ptr,
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    raw = bytes(data or b"")
+    in_buf = ctypes.create_string_buffer(raw, max(1, len(raw)))
+    in_blob = _DataBlob(len(raw), ctypes.cast(in_buf, ctypes.c_void_p))
+    ent_buf = ctypes.create_string_buffer(_LOGIN_ENTROPY, len(_LOGIN_ENTROPY))
+    ent_blob = _DataBlob(len(_LOGIN_ENTROPY), ctypes.cast(ent_buf, ctypes.c_void_p))
+    out_blob = _DataBlob()
+    if protect:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob), "DataProcessingWorkbench Aliyun login",
+            ctypes.byref(ent_blob), None, None, 0x01, ctypes.byref(out_blob),
+        )
+    else:
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, ctypes.byref(ent_blob),
+            None, None, 0x01, ctypes.byref(out_blob),
+        )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise CloudError(f"Windows DPAPI 处理阿里云账号密码失败（错误码 {err}）")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+_SMS_BENIGN_HINTS = (
+    "请输入验证码", "请输入 6 位", "请输入6位", "请输入手机验证码",
+    "验证码不能为空", "验证码格式", "请输入正确的验证码",
+    "验证码已发送", "已发送验证码", "验证码发送成功",
+)
+_SMS_FAILURE_HINTS = (
+    "发送失败", "发送验证码失败", "验证码发送失败", "无法发送", "频繁",
+    "上限", "超过", "锁定", "禁用", "网络", "异常", "错误", "重试", "失败", "过期",
+)
+
+
+def _is_benign_sms_hint(text: str) -> bool:
+    """短信发送期间输入框的“请输入验证码”等校验提示不是发送失败。"""
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if any(k in s for k in _SMS_FAILURE_HINTS):
+        return False
+    return any(k in s for k in _SMS_BENIGN_HINTS) or ("验证码" in s and "请输入" in s)
 
 
 def session_file_path(profile_dir: str | Path) -> Path:
@@ -1430,9 +1587,6 @@ class AliyunGateway:
                 raise CloudError(str(clicked.get("reason") or "未能发送验证码，请稍后重试"))
             deadline = time.monotonic() + 12.0
             while time.monotonic() < deadline:
-                err = self._login_error_text((frame_id,))
-                if err:
-                    raise CloudError(f"发送验证码失败：{err}")
                 if self._login_captcha_visible((frame_id,)):
                     raise CloudError("发送验证码需要图形验证码或其他安全验证，当前无法自动完成")
                 try:
@@ -1443,6 +1597,9 @@ class AliyunGateway:
                     fb = {}
                 if fb.get("toast") or "后可重新发送" in str(fb.get("text") or ""):
                     return {"ok": True, "message": "验证码已发送到手机，请查收短信并在 5 分钟内输入 6 位验证码"}
+                err = self._login_error_text((frame_id,))
+                if err and not _is_benign_sms_hint(err):
+                    raise CloudError(f"发送验证码失败：{err}")
                 time.sleep(0.35)
             return {"ok": True, "message": "已请求发送验证码，请查收手机短信（有效期 5 分钟）"}
 
@@ -1875,6 +2032,36 @@ class AliyunCollector:
         """是否存在可恢复的阿里云登录态（不代表阿里云服务器仍认可该会话）。"""
         try:
             return has_saved_session(self.config.get("profile_dir") or default_profile_dir())
+        except Exception:
+            return False
+
+    def _login_profile_dir(self) -> Path:
+        return Path(self.config.get("profile_dir") or default_profile_dir())
+
+    def has_saved_login(self) -> bool:
+        """是否已在本机加密保存阿里云账号密码。"""
+        try:
+            return has_saved_login(self._login_profile_dir())
+        except Exception:
+            return False
+
+    def load_login_credentials(self) -> dict | None:
+        try:
+            return load_login_credentials(self._login_profile_dir())
+        except Exception:
+            return None
+
+    def save_login_credentials(self, username: str, password: str,
+                               account_type: str = "ram") -> bool:
+        try:
+            return save_login_credentials(
+                self._login_profile_dir(), username, password, account_type)
+        except Exception:
+            return False
+
+    def clear_login_credentials(self) -> bool:
+        try:
+            return clear_login_credentials(self._login_profile_dir())
         except Exception:
             return False
 

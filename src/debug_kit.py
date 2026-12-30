@@ -118,7 +118,8 @@ def save_home_buttons(path: Path, items: list[dict]) -> None:
 
 DEFAULT_TIMER_CFG: dict = {"sensor": "", "return": True, "save": True, "n": "10",
                            "unit": "分钟", "offset": "2", "count": "1",
-                           "freq": "", "sent_at": ""}
+                           "freq": "", "sent_at": "",
+                           "start_mode": "指定时间点", "start_time": ""}
 
 _TIMER_KEYS = set(DEFAULT_TIMER_CFG)
 
