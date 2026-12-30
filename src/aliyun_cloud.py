@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.7）。
+"""阿里云物联网平台日志拉取（v2.8）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
 可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
@@ -12,6 +12,8 @@
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
 网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
+每台设备自动建立「阿里云采集/<设备号>」子项目，各自保存原始报文与数据库；
+升级后首次启动会把旧版云根库中的数据按设备拆到对应子项目并保留备份。
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import threading
@@ -545,8 +548,310 @@ def ensure_cloud_project(app_dir: str | Path, store: pm.ProjectStore | None = No
     store = store or pm.ProjectStore(Path(app_dir))
     rec = next((p for p in store.projects if p.get("name") == CLOUD_PROJECT_NAME), None)
     if rec is None:
-        rec = store.create(CLOUD_PROJECT_NAME)
+        rec = store.create(CLOUD_PROJECT_NAME, kind="cloud")
+    elif rec.get("kind") != "cloud":
+        rec["kind"] = "cloud"
+        try:
+            store.save()
+        except Exception:
+            pass
     return store, rec
+
+
+def cloud_parent_ids(store: pm.ProjectStore) -> set[str]:
+    """识别阿里云根项目 id（兼容没有 kind 的旧注册表）。"""
+    out: set[str] = set()
+    for p in store.projects:
+        if p.get("kind") == "cloud" or p.get("name") == CLOUD_PROJECT_NAME:
+            if not p.get("parent_id"):
+                out.add(str(p.get("id") or ""))
+    return out
+
+
+def cloud_migration_needed(app_dir: str | Path, store: pm.ProjectStore | None = None) -> bool:
+    """启动时是否需要把旧云根库的历史数据拆到设备子项目（只读检查，不修改数据）。"""
+    store = store or pm.ProjectStore(Path(app_dir))
+    rec = next((p for p in store.projects
+                if p.get("kind") == "cloud" or p.get("name") == CLOUD_PROJECT_NAME), None)
+    if rec is None:
+        return False
+    src_db = pm.project_db_path(store.path_of(rec))
+    if not src_db.is_file():
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliyun_message'").fetchone():
+            return False
+        meta = conn.execute("SELECT value FROM meta WHERE key='cloud_split_v28'").fetchone()
+        if meta and str(meta[0]) == "1":
+            return False
+        return conn.execute("SELECT 1 FROM aliyun_message LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+
+def is_cloud_record(store: pm.ProjectStore | None, rec: dict | None) -> bool:
+    """根项目、设备子项目都算阿里云项目（实时采集不得写入）。"""
+    if not rec or store is None:
+        return False
+    if rec.get("kind") == "cloud" or rec.get("name") == CLOUD_PROJECT_NAME:
+        return True
+    parent = str(rec.get("parent_id") or "")
+    if parent:
+        if str(rec.get("kind") or "").startswith("cloud"):
+            return True
+        return parent in cloud_parent_ids(store)
+    return False
+
+
+def cloud_device_record(app_dir: str | Path, store: pm.ProjectStore,
+                        parent: dict, device: str) -> tuple[dict, Path, Path, Path]:
+    """取得/创建设备子项目，返回 (记录, 根目录, DB 路径, 原始 JSON 目录)。"""
+    name = str(device or "").strip()
+    if not name:
+        raise CloudError("设备号不能为空")
+    rec = store.ensure_child(str(parent.get("id") or ""), name, kind="cloud_device")
+    root = pm.ensure_project_dirs(store.path_of(rec))
+    db_path = pm.project_db_path(root)
+    raw_dir = root / pm.DATA_DIR_NAME / RAW_DIR_NAME
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    return rec, root, db_path, raw_dir
+
+
+def migrate_cloud_to_subprojects(app_dir: str | Path,
+                                 store: pm.ProjectStore | None = None,
+                                 parent: dict | None = None) -> dict:
+    """把旧版云根库中按设备记录的数据迁移到各设备子项目。
+
+    - 备份旧根数据库一次到 云项目/备份/；子库核对通过后同盘移动原始 JSON（失败回退复制）；
+    - 复制 board / 各 sample_XX / reply / aliyun_message / archive_keep 表；
+    - 仅迁移能由审计记录明确归属单一设备的采集板，无法判断的留在根库；
+    - 事务提交并核对子库数量后才删除根库行；重复调用幂等。
+    """
+    store = store or pm.ProjectStore(Path(app_dir))
+    store, parent = (store, parent) if parent is not None else ensure_cloud_project(app_dir, store)
+    parent_root = store.path_of(parent)
+    src_db = pm.project_db_path(parent_root)
+    src_raw = parent_root / pm.DATA_DIR_NAME / RAW_DIR_NAME
+    result = {"migrated_devices": [], "boards": 0, "audit": 0,
+              "samples": 0, "raw_files": 0, "skipped": [], "already": False}
+    if not src_db.is_file():
+        return result
+    sconn = sqlite3.connect(str(src_db))
+    sconn.row_factory = sqlite3.Row
+    try:
+        has_audit = sconn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliyun_message'"
+        ).fetchone()
+        if not has_audit:
+            # 没有云审计表时无需拆分；只由 ensure_project 保证子项目存在
+            return result
+        meta = sconn.execute("SELECT value FROM meta WHERE key='cloud_split_v28'").fetchone()
+        if meta and str(meta[0]) == "1":
+            result["already"] = True
+            return result
+        try:
+            _ensure_cloud_table(sconn)
+        except Exception:
+            pass
+        audit_rows = sconn.execute(
+            "SELECT message_id, lower(device_name) AS dev, board_no FROM aliyun_message"
+        ).fetchall()
+        if not audit_rows:
+            # 空根库：标记迁移完成，后续只创建空子项目
+            sconn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('cloud_split_v28','1')")
+            sconn.commit()
+            return result
+        cfg = load_config(app_dir)
+        display: dict[str, str] = {}
+        for d in cfg.get("devices") or []:
+            dn = str(d.get("device") or "").strip()
+            if dn:
+                display[dn.casefold()] = dn
+        for r in audit_rows:
+            dev = str(r["dev"] or "").strip()
+            if dev and dev not in display:
+                display[dev] = dev
+        board_devs: dict[str, set[str]] = {}
+        devs: list[str] = list(display.keys())
+        for d in cfg.get("devices") or []:
+            k = str(d.get("device") or "").strip().casefold()
+            if k and k not in devs:
+                devs.append(k)
+        for r in audit_rows:
+            dev = str(r["dev"] or "").strip()
+            bn = str(r["board_no"] or "").strip()
+            if dev and bn:
+                board_devs.setdefault(bn, set()).add(dev)
+        # 备份旧根库与注册表一次
+        backup_dir = parent_root / "备份"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        bak_db = backup_dir / "v2.8迁移前_振弦库.db"
+        if not bak_db.exists():
+            # 用 SQLite 在线备份，确保 WAL 中尚未合并的数据也完整进入备份。
+            bak_conn = sqlite3.connect(str(bak_db))
+            try:
+                sconn.backup(bak_conn)
+            finally:
+                bak_conn.close()
+        reg_bak = backup_dir / "v2.8迁移前_项目列表.json"
+        try:
+            if not reg_bak.exists():
+                shutil.copy2(store.reg_path, reg_bak)
+        except Exception:
+            pass
+        sample_tables = [r[0] for r in sconn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sample_%'"
+        ).fetchall()]
+        board_rows = {str(r["board_no"]): dict(r) for r in sconn.execute("SELECT * FROM board").fetchall()}
+        for dev in devs:
+            disp = display.get(dev) or dev
+            rec, root, child_db, child_raw = cloud_device_record(
+                app_dir, store, parent, disp)
+            # 创建子库 schema
+            tconn = db.connect(child_db)
+            _ensure_cloud_table(tconn)
+            tconn.close()
+            # 提取本设备的审计、板号、样本、原始文件信息
+            d_audit = [dict(r) for r in sconn.execute(
+                "SELECT * FROM aliyun_message WHERE lower(device_name)=?", (dev,)).fetchall()]
+            mids = [str(r.get("message_id") or "") for r in d_audit if r.get("message_id")]
+            boards = sorted(bn for bn, owners in board_devs.items()
+                            if owners == {dev} and bn in board_rows)
+            ambiguous = sorted(bn for bn, owners in board_devs.items()
+                               if dev in owners and len(owners) > 1)
+            if ambiguous:
+                result["skipped"].extend(ambiguous)
+            # 计数（源）
+            src_counts: dict[str, int] = {}
+            board_ids = [int(board_rows[bn]["id"]) for bn in boards]
+            if board_ids:
+                qb = ",".join("?" * len(board_ids))
+                for tbl in sample_tables:
+                    try:
+                        src_counts[tbl] = int(sconn.execute(
+                            f"SELECT COUNT(*) FROM \"{tbl}\" WHERE board_id IN ({qb})", board_ids).fetchone()[0])
+                    except Exception:
+                        pass
+            # 子库 schema 已建；在源连接里 ATTACH 子库按表复制
+            sconn.execute("ATTACH DATABASE ? AS dst", (str(child_db),))
+            try:
+                # 复制板、样本、应答、归档保护标记
+                if boards:
+                    qb2 = ",".join("?" * len(boards))
+                    sconn.execute(
+                        f"INSERT OR IGNORE INTO dst.board SELECT * FROM main.board WHERE board_no IN ({qb2})", boards)
+                    sconn.execute(
+                        f"INSERT OR IGNORE INTO dst.reply SELECT * FROM main.reply WHERE board_no IN ({qb2})", boards)
+                    sconn.execute(
+                        f"INSERT OR IGNORE INTO dst.archive_keep SELECT * FROM main.archive_keep WHERE board_no IN ({qb2})", boards)
+                    qids = ",".join("?" * len(board_ids))
+                    for tbl in sample_tables:
+                        try:
+                            sconn.execute(
+                                f"INSERT OR IGNORE INTO dst.\"{tbl}\" SELECT * FROM main.\"{tbl}\" "
+                                f"WHERE board_id IN ({qids})", board_ids)
+                        except Exception as exc:
+                            result["skipped"].append(f"{disp}/{tbl}: {exc}")
+                if mids:
+                    qm = ",".join("?" * len(mids))
+                    sconn.execute(
+                        f"INSERT OR IGNORE INTO dst.aliyun_message SELECT * FROM main.aliyun_message "
+                        f"WHERE message_id IN ({qm})", mids)
+                    sconn.execute(
+                        f"INSERT OR IGNORE INTO dst.archive_keep_message SELECT * FROM main.archive_keep_message "
+                        f"WHERE message_id IN ({qm})", mids)
+                sconn.commit()
+                # 核对子库数量（允许多次迁移时子库已有更多）
+                if boards:
+                    qb2 = ",".join("?" * len(boards))
+                    got_b = int(sconn.execute(
+                        f"SELECT COUNT(*) FROM dst.board WHERE board_no IN ({qb2})", boards).fetchone()[0])
+                    if got_b < len(boards):
+                        raise RuntimeError(f"子项目 {disp} 板数据复制不完整")
+                    qids = ",".join("?" * len(board_ids))
+                    for tbl, n in src_counts.items():
+                        got = int(sconn.execute(
+                            f"SELECT COUNT(*) FROM dst.\"{tbl}\" WHERE board_id IN ({qids})", board_ids).fetchone()[0])
+                        if got < n:
+                            raise RuntimeError(f"子项目 {disp} {tbl} 样本复制不完整：{got}/{n}")
+                if mids:
+                    qm = ",".join("?" * len(mids))
+                    got_a = int(sconn.execute(
+                        f"SELECT COUNT(*) FROM dst.aliyun_message WHERE message_id IN ({qm})", mids).fetchone()[0])
+                    if got_a < len(mids):
+                        raise RuntimeError(f"子项目 {disp} 审计记录复制不完整：{got_a}/{len(mids)}")
+                # 子库数据核对通过后再移动原始 JSON。子项目就在父项目目录下，
+                # 同一磁盘内用 os.replace 只是改名（约 2.7 万个文件可明显缩短迁移耗时）；
+                # 即使中途失败，文件也只会在源目录或目标目录之一，不会丢失，重跑可续。
+                moved_raw = 0
+                for mid in mids:
+                    sp = src_raw / db._raw_file_name(mid)
+                    if not sp.is_file():
+                        continue
+                    dp = child_raw / sp.name
+                    if dp.exists():
+                        sp.unlink()
+                        moved_raw += 1
+                        continue
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.replace(sp, dp)
+                    except OSError:
+                        shutil.copy2(sp, dp)
+                        sp.unlink()
+                    moved_raw += 1
+                # 删除根库中本设备数据
+                if boards:
+                    qb2 = ",".join("?" * len(boards))
+                    qids = ",".join("?" * len(board_ids))
+                    for tbl in sample_tables:
+                        try:
+                            sconn.execute(
+                                f"DELETE FROM main.\"{tbl}\" WHERE board_id IN ({qids})", board_ids)
+                        except Exception:
+                            pass
+                    sconn.execute("DELETE FROM main.reply WHERE board_no IN (%s)" % qb2, boards)
+                    sconn.execute("DELETE FROM main.archive_keep WHERE board_no IN (%s)" % qb2, boards)
+                    sconn.execute("DELETE FROM main.board WHERE board_no IN (%s)" % qb2, boards)
+                if mids:
+                    qm = ",".join("?" * len(mids))
+                    sconn.execute(f"DELETE FROM main.aliyun_message WHERE message_id IN ({qm})", mids)
+                    sconn.execute(f"DELETE FROM main.archive_keep_message WHERE message_id IN ({qm})", mids)
+                sconn.commit()
+            finally:
+                try:
+                    sconn.execute("DETACH DATABASE dst")
+                except Exception:
+                    pass
+            result["migrated_devices"].append({"device": disp, "project_id": rec.get("id"),
+                                               "boards": len(boards), "audit": len(mids),
+                                               "samples": sum(src_counts.values()),
+                                               "raw_files": moved_raw})
+            result["boards"] += len(boards)
+            result["audit"] += len(mids)
+            result["samples"] += sum(src_counts.values())
+            result["raw_files"] += moved_raw
+        sconn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('cloud_split_v28','1')")
+        sconn.commit()
+        try:
+            db._recompute_board_stats(sconn)
+            sconn.commit()
+        except Exception:
+            pass
+    finally:
+        try:
+            sconn.close()
+        except Exception:
+            pass
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2065,16 +2370,42 @@ class AliyunCollector:
         except Exception:
             return False
 
-    def ensure_project(self) -> tuple[Path, Path]:
+    def ensure_project(self, device: str | None = None) -> tuple[Path, Path]:
+        """确保阿里云根项目与所有设备子项目存在。
+
+        指定 device 时返回该设备子项目的 (DB 路径, 原始 JSON 目录)；
+        不指定时仍返回根项目路径（兼容旧调用），同时保证设备子项目已创建。
+        """
         with self._lock:
             store = self._store or pm.ProjectStore(self.app_dir)
             store, rec = ensure_cloud_project(self.app_dir, store)
             self._store = store
             self._project_rec = rec
+            try:
+                migrate_cloud_to_subprojects(self.app_dir, store, parent=rec)
+            except Exception as exc:
+                self.add_event(f"旧云数据迁移到设备子项目失败：{exc}")
             root = store.path_of(rec)
-            self._db_path = root / "数据库" / "振弦库.db"
-            self._raw_dir = root / "数据" / RAW_DIR_NAME
-            self._raw_dir.mkdir(parents=True, exist_ok=True)
+            parent_db = root / "数据库" / "振弦库.db"
+            parent_raw = root / "数据" / RAW_DIR_NAME
+            parent_raw.mkdir(parents=True, exist_ok=True)
+            for d in self.config.get("devices") or []:
+                name = str(d.get("device") or "").strip()
+                if not name:
+                    continue
+                try:
+                    cloud_device_record(self.app_dir, store, rec, name)
+                except Exception:
+                    pass
+            if device:
+                drec, _droot, ddb, draw = cloud_device_record(
+                    self.app_dir, store, rec, device)
+                self._device_rec = drec
+                self._db_path = ddb
+                self._raw_dir = draw
+                return ddb, draw
+            self._db_path = parent_db
+            self._raw_dir = parent_raw
             return self._db_path, self._raw_dir
 
     # ---- scheduler ----
@@ -2307,7 +2638,7 @@ class AliyunCollector:
         region = str(cfg.get("region_id") or "cn-shanghai").strip()
         if not instance or not product_key or not device:
             raise CloudError("实例 ID / ProductKey / 设备号 不完整，请先保存配置")
-        db_path, raw_dir = self.ensure_project()
+        db_path, raw_dir = self.ensure_project(device)
         gw = gateway or self._get_gateway()
         now = time.time()
         lookback = _to_int(dev.get("lookback_min"), 15, 1, 1440)

@@ -144,7 +144,7 @@ def main():
     res1 = coll.poll_device(key, gateway=fake)
     check("first poll counts", res1["fetched"] == 3 and res1["new_messages"] == 2
           and res1["samples_new"] == 2 and res1["parse_errors"] == 1, res1)
-    db_path, raw_dir = coll.ensure_project()
+    db_path, raw_dir = coll.ensure_project("04000000000341")
     check("raw archive files", len(list(raw_dir.glob("*.json"))) == 3,
           sorted(p.name for p in raw_dir.glob("*.json")))
     conn = db.connect(str(db_path))

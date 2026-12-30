@@ -240,17 +240,34 @@ try:
         tab.aliyun.trigger_now = orig_trigger_all
         tab.aliyun.trigger_device = orig_trigger_device
 
-    # v2.7：区域/并发/限速/周期/回溯/设备周期回溯改为选择框
-    assert isinstance(tab.cb_region, ttk.Combobox), type(tab.cb_region)
-    assert str(tab.cb_region.cget("state")) == "readonly", tab.cb_region.cget("state")
-    assert any("华东2（上海）" in str(v) for v in tab.cb_region.cget("values")), \
-        tab.cb_region.cget("values")
-    for name in ("cb_conc", "cb_rps", "cb_g_interval", "cb_g_lookback"):
-        cb = getattr(tab, name)
-        assert isinstance(cb, ttk.Combobox), (name, type(cb))
-        assert str(cb.cget("state")) == "readonly", (name, cb.cget("state"))
-    tab.var_region.set("华东2（上海）")
-    assert tab._build_config()["region_id"] == "cn-shanghai", tab._build_config()
+    # v2.7/v2.8：全局设置已移入右上角设置页，区域/并发/限速/周期/回溯仍为选择框
+    assert not hasattr(tab, "cb_region"), "云采集页顶部全局设置应已移除"
+    sd = work.SettingsDialog(app, work.APP_DIR / "ai_config.json",
+                             on_saved=app._settings_saved, app_dir=work.APP_DIR,
+                             page="cloud")
+    app.update()
+    try:
+        assert sd._cur_page == "cloud", sd._cur_page
+        assert isinstance(sd.cv_cb_region, ttk.Combobox), type(sd.cv_cb_region)
+        assert str(sd.cv_cb_region.cget("state")) == "readonly", sd.cv_cb_region.cget("state")
+        assert any("华东2（上海）" in str(v) for v in sd.cv_cb_region.cget("values")), \
+            sd.cv_cb_region.cget("values")
+        for name in ("cv_cb_conc", "cv_cb_rps", "cv_cb_interval", "cv_cb_lookback"):
+            cb = getattr(sd, name)
+            assert isinstance(cb, ttk.Combobox), (name, type(cb))
+            assert str(cb.cget("state")) == "readonly", (name, cb.cget("state"))
+        sd.cv_region.set("华东2（上海）")
+        sd.cv_conc.set("3")
+        sd.cv_instance.set("iot-060a02ah")
+        sd._save_cloud_page()
+        app.update()
+        current = tab._build_config()
+        assert current["region_id"] == "cn-shanghai", current
+        assert current["concurrency"] == 3, current
+        assert current["instance_id"] == "iot-060a02ah", current
+    finally:
+        sd.destroy()
+        app.update()
 
     dev_dlg = work.CloudDeviceDialog(tab, None, {"interval_sec": 300, "lookback_min": 15})
     app.update()

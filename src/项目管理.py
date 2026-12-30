@@ -106,6 +106,8 @@ class ProjectStore:
                             "id": pid, "name": name,
                             "dir": str(item.get("dir") or "").strip(),
                             "created": str(item.get("created") or _now()),
+                            "parent_id": str(item.get("parent_id") or "").strip(),
+                            "kind": str(item.get("kind") or "").strip(),
                         })
         except Exception:
             projects, active = [], DEFAULT_ID
@@ -161,8 +163,13 @@ class ProjectStore:
     def active_data_dir(self) -> Path:
         return project_data_dir(self.active_path())
 
+    def children(self, parent_id: str) -> list[dict]:
+        """返回某项目下的直接子项目（按注册顺序）。"""
+        pid = str(parent_id or "")
+        return [p for p in self.projects if str(p.get("parent_id") or "") == pid]
+
     # ---------------- 修改
-    def create(self, name: str) -> dict:
+    def create(self, name: str, parent_id: str = "", kind: str = "") -> dict:
         """新建项目：建目录、建空数据库，追加到注册表并保存。"""
         raw = str(name or "").strip()
         if not raw:
@@ -172,7 +179,13 @@ class ProjectStore:
         safe = _safe_dir_name(raw)
         if any(p["name"].strip().lower() == raw.lower() for p in self.projects):
             raise ValueError(f"项目「{raw}」已存在")
-        base = self.app_dir / PROJECTS_DIR_NAME
+        parent = self.get(parent_id) if parent_id else None
+        if parent_id and parent is None:
+            raise ValueError(f"父项目不存在：{parent_id}")
+        if parent is not None:
+            base = self.path_of(parent)
+        else:
+            base = self.app_dir / PROJECTS_DIR_NAME
         base.mkdir(parents=True, exist_ok=True)
         folder = base / safe
         if folder.exists() and any(folder.iterdir()):
@@ -187,6 +200,8 @@ class ProjectStore:
             "name": raw,
             "dir": folder.relative_to(self.app_dir).as_posix(),
             "created": _now(),
+            "parent_id": str(parent_id or ""),
+            "kind": str(kind or ""),
         }
         self.projects.append(rec)
         try:
@@ -196,6 +211,16 @@ class ProjectStore:
             self.projects.pop()
             raise
         return rec
+
+    def ensure_child(self, parent_id: str, name: str, kind: str = "cloud_device") -> dict:
+        """返回父项目下同名子项目，不存在则创建（按设备号/名称忽略大小写匹配）。"""
+        raw = str(name or "").strip()
+        if not raw:
+            raise ValueError("子项目名称不能为空")
+        for p in self.children(parent_id):
+            if p["name"].strip().lower() == raw.lower():
+                return p
+        return self.create(raw, parent_id=parent_id, kind=kind)
 
     def set_active(self, pid: str) -> dict:
         rec = self.get(pid)
@@ -229,6 +254,8 @@ class ProjectStore:
         rec = self.get(pid)
         if rec is None:
             raise ValueError(f"项目不存在：{pid}")
+        if self.children(pid):
+            raise ValueError("该项目下还有子项目，请先移除子项目")
         self.projects.remove(rec)
         if self.active_id == pid:
             self.active_id = DEFAULT_ID

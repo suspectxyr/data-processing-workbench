@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 import queue
 import threading
@@ -32,7 +33,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.7 · 2026-12-30"
+APP_VERSION = "v2.8 · 2026-12-30"
 
 # 常用选项（选择框；旧配置里列表外的值也会自动补进候选项并保留）
 BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400",
@@ -204,8 +205,28 @@ class App(tk.Tk):
         self.var_foot = tk.StringVar(value="就绪")
         self.var_foot_dir = tk.StringVar(value="")
         self.var_project = tk.StringVar(value="")
-        self._set_project_globals(self.project_store.active_project())
         self._expanded_projects: set[str] = set()
+        # v2.8：启动时若已有旧版云根项目，先把历史数据迁移到设备子项目；
+        # 迁移失败则保持旧数据不动，不能导致启动崩溃。
+        try:
+            has_cloud = bool(cloud.cloud_parent_ids(self.project_store)) or any(
+                p.get("name") == cloud.CLOUD_PROJECT_NAME for p in self.project_store.projects)
+            if has_cloud:
+                if cloud.cloud_migration_needed(APP_DIR, self.project_store):
+                    self._migrate_cloud_splash()
+                else:
+                    cloud.migrate_cloud_to_subprojects(APP_DIR, self.project_store)
+                for cid in cloud.cloud_parent_ids(self.project_store):
+                    if self.project_store.children(cid):
+                        self._expanded_projects.add(cid)
+                active = self.project_store.active_project()
+                if str(active.get("id") or "") in cloud.cloud_parent_ids(self.project_store):
+                    pick = self._preferred_cloud_child(str(active.get("id") or ""))
+                    if pick is not None:
+                        self.project_store.set_active(pick["id"])
+        except Exception:
+            pass
+        self._set_project_globals(self.project_store.active_project())
 
         style = ttk.Style(self)
         try:
@@ -298,6 +319,66 @@ class App(tk.Tk):
         if hasattr(self, "var_project"):
             self.var_project.set(f"{PROJECT_NAME}\n{PROJECT_DIR}")
 
+    def _preferred_cloud_child(self, parent_id: str) -> dict | None:
+        """云根项目不直接承载数据时，优先切到配置中第一个启用的设备子项目。"""
+        kids = self.project_store.children(parent_id)
+        if not kids:
+            return None
+        try:
+            cfg = cloud.load_config(APP_DIR)
+            enabled = {str(d.get("device") or "").casefold()
+                       for d in cfg.get("devices") or [] if d.get("enabled")}
+            for k in kids:
+                if str(k.get("name") or "").casefold() in enabled:
+                    return k
+        except Exception:
+            pass
+        return kids[0]
+
+    def _migrate_cloud_splash(self) -> None:
+        """首次升级 v2.8 时在启动画面里迁移旧云数据，保持界面可重绘并提示等待。"""
+        old_title = f"数据处理工作台 {APP_VERSION} —— 实时监测 / 分析 / 数据库"
+        self.title("数据处理工作台 — 正在整理阿里云历史数据…")
+        box = tk.Frame(self, bg=CARD, highlightbackground=GRID, highlightthickness=1)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=620, height=150)
+        tk.Label(box, text="正在把旧版阿里云采集整理到设备子项目",
+                 bg=CARD, fg=INK, font=("Microsoft YaHei UI", 13, "bold")).pack(pady=(32, 8))
+        tk.Label(box, text="历史数据较多时约需半分钟；原始文件不会丢失，完成前请勿关闭窗口。",
+                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 10)).pack()
+        try:
+            self.update_idletasks()
+            self.update()
+        except tk.TclError:
+            return
+        errors: list[Exception] = []
+
+        def work() -> None:
+            try:
+                cloud.migrate_cloud_to_subprojects(APP_DIR, self.project_store)
+            except Exception as exc:  # 迁移失败时保留旧数据，启动后仍可继续使用
+                errors.append(exc)
+
+        th = threading.Thread(target=work, name="cloud-migrate", daemon=True)
+        th.start()
+        while th.is_alive():
+            try:
+                self.update()
+            except tk.TclError:
+                return
+            time.sleep(0.03)
+        try:
+            th.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            box.destroy()
+        except Exception:
+            pass
+        try:
+            self.title(old_title)
+        except Exception:
+            pass
+
     def _build_project_sidebar(self, parent: tk.Misc) -> None:
         side = tk.Frame(parent, bg=BG, width=205)
         side.pack(side="left", fill="y", padx=(0, 8))
@@ -340,7 +421,20 @@ class App(tk.Tk):
         if not hasattr(self, "project_tree"):
             return
         self.project_tree.delete(*self.project_tree.get_children())
-        for p in self.project_store.projects:
+        # 当前项目的上级项目保持展开，确保子项目节点可见
+        cur = self.project_store.get(self.current_project["id"])
+        guard: set[str] = set()
+        cloud_parents = cloud.cloud_parent_ids(self.project_store)
+        while cur is not None and cur.get("parent_id") and cur["id"] not in guard:
+            guard.add(cur["id"])
+            # 云根是设备容器，允许用户收起；普通父子项目仍自动展开当前项目的上级。
+            if cur.get("parent_id") not in cloud_parents:
+                self._expanded_projects.add(cur["parent_id"])
+            cur = self.project_store.get(cur["parent_id"])
+        tops = [p for p in self.project_store.projects
+                if not p.get("parent_id")
+                or self.project_store.get(p["parent_id"]) is None]
+        for p in tops:
             pid = p["id"]
             iid = f"proj:{pid}"
             expanded = pid in self._expanded_projects
@@ -374,9 +468,26 @@ class App(tk.Tk):
             archives = db.list_archives(db_file)
         except Exception:
             archives = []
-        if not rows and not archives:
+        children = self.project_store.children(pid)
+        if children:
+            for child in children:
+                cid = child["id"]
+                ciid = f"proj:{cid}"
+                cexpanded = cid in self._expanded_projects
+                ctags = ("active",) if cid == self.current_project["id"] else ()
+                self.project_tree.insert(
+                    iid, "end", iid=ciid,
+                    text=("   - " if cexpanded else "   + ") + child["name"],
+                    open=cexpanded, tags=ctags + ("child",))
+                if cexpanded:
+                    self._populate_project_types(ciid, child)
+        if not rows and not archives and not children:
+            empty_text = ("   （暂无设备子项目）"
+                          if rec.get("kind") == "cloud"
+                          or rec.get("name") == cloud.CLOUD_PROJECT_NAME
+                          else "   （暂无板数据）")
             self.project_tree.insert(iid, "end", iid=f"empty:{pid}",
-                                     text="   （暂无板数据）", tags=("empty",))
+                                     text=empty_text, tags=("empty",))
             return
         for code, n in rows:
             label = self._type_node_text(code, db.type_schema(code).name, n)
@@ -430,6 +541,17 @@ class App(tk.Tk):
             rec = self.project_store.get(pid)
             if rec is None:
                 return "break"
+            if pid in cloud.cloud_parent_ids(self.project_store):
+                # 云根项目是设备子项目的容器：点击只展开/收起，不切到空壳根项目。
+                if pid in self._expanded_projects:
+                    self._expanded_projects.discard(pid)
+                else:
+                    self._expanded_projects.add(pid)
+                self._reload_projects()
+                self.project_tree.selection_set(f"proj:{pid}")
+                self.project_tree.focus(f"proj:{pid}")
+                self.project_tree.see(f"proj:{pid}")
+                return "break"
             # 点击项目行：切换为当前项目，并展开/收起其板类型
             if pid in self._expanded_projects:
                 self._expanded_projects.discard(pid)
@@ -458,6 +580,12 @@ class App(tk.Tk):
         if rec is None:
             return
         self._expanded_projects.add(pid)
+        cur = rec
+        guard: set[str] = set()
+        while cur is not None and cur.get("parent_id") and cur["id"] not in guard:
+            guard.add(cur["id"])
+            self._expanded_projects.add(cur["parent_id"])
+            cur = self.project_store.get(cur["parent_id"])
         if pid != self.current_project["id"]:
             self.switch_project(pid)
         if not self.project_tree.exists(f"kind:{pid}:{code}"):
@@ -483,6 +611,12 @@ class App(tk.Tk):
         if pid != self.current_project["id"]:
             self.switch_project(pid)
         self._expanded_projects.add(pid)
+        cur = rec
+        guard: set[str] = set()
+        while cur is not None and cur.get("parent_id") and cur["id"] not in guard:
+            guard.add(cur["id"])
+            self._expanded_projects.add(cur["parent_id"])
+            cur = self.project_store.get(cur["parent_id"])
         path = db.archive_dir_for_db(pm.project_db_path(self.project_store.path_of(rec))) / name
         try:
             self.nb.select(2)
@@ -759,9 +893,10 @@ class App(tk.Tk):
         except Exception:
             pass
 
-    def open_settings(self) -> None:
+    def open_settings(self, page: str | None = None) -> None:
         SettingsDialog(self, APP_DIR / "ai_config.json",
-                       on_saved=self._settings_saved, app_dir=APP_DIR)
+                       on_saved=self._settings_saved, app_dir=APP_DIR,
+                       page=page)
 
     def open_upgrade(self) -> None:
         """兼容旧调用：升级入口已并入设置窗口。"""
@@ -774,6 +909,10 @@ class App(tk.Tk):
             pass
         try:
             self.tab_mon._refresh_quick_buttons()
+        except Exception:
+            pass
+        try:
+            self.tab_cloud.reload_config()
         except Exception:
             pass
         self.say("设置已保存")
@@ -1899,10 +2038,10 @@ class MonitorTab(ttk.Frame):
         """实时采集前明确目标项目；禁止写入阿里云采集项目，支持暂存到临时项目。"""
         app = self.app
         current = app.current_project
-        current_allowed = (str(current.get("name") or "").strip() != cloud.CLOUD_PROJECT_NAME)
+        current_allowed = not cloud.is_cloud_record(app.project_store, current)
         others = [p for p in app.project_store.projects
                   if p.get("id") != current.get("id")
-                  and str(p.get("name") or "").strip() != cloud.CLOUD_PROJECT_NAME]
+                  and not cloud.is_cloud_record(app.project_store, p)]
 
         dlg = tk.Toplevel(self)
         dlg.title("选择实时采集数据存放项目")
@@ -1993,7 +2132,7 @@ class MonitorTab(ttk.Frame):
         if rec is None:
             messagebox.showerror("选择项目", "没有找到目标项目，请重试。")
             return False
-        if str(rec.get("name") or "").strip() == cloud.CLOUD_PROJECT_NAME:
+        if cloud.is_cloud_record(app.project_store, rec):
             messagebox.showwarning("不能写入阿里云采集项目",
                                    "「阿里云采集」项目只用于云端拉取，不能写入实时采集数据。")
             return False
@@ -2162,7 +2301,8 @@ class MonitorTab(ttk.Frame):
                        prefix: str = "采集",
                        db_enabled: bool | None = None) -> bool:
         """打开共享串口（v1.42：若 UTC 软件已打开串口，则桥接 UTC 软件收发）。"""
-        if str(PROJECT_NAME or "").strip() == cloud.CLOUD_PROJECT_NAME:
+        if cloud.is_cloud_record(getattr(self.app, "project_store", None),
+                                 getattr(self.app, "current_project", None)):
             messagebox.showwarning(
                 "实时采集目标不允许",
                 "「阿里云采集」项目只用于云端拉取，不能写入实时采集数据。\n"
@@ -6192,13 +6332,14 @@ class SettingsDialog(tk.Toplevel):
     不再因为内容过长把底部按钮挤出窗口；同时支持按指令自定义「下一条之前的间隔」。
     """
 
-    PAGES = [("ai", "AI 接口"), ("buttons", "主页快捷按钮"),
+    PAGES = [("ai", "AI 接口"), ("cloud", "阿里云采集"),
+             ("buttons", "主页快捷按钮"),
              ("intervals", "命令间隔"), ("ftest", "功能测试"),
              ("log", "事件日志"),
              ("update", "程序更新")]
 
     def __init__(self, master, cfg_path: Path, on_saved=None,
-                 app_dir: Path | None = None) -> None:
+                 app_dir: Path | None = None, page: str | None = None) -> None:
         super().__init__(master)
         self.title("设置")
         self.configure(bg=BG)
@@ -6218,6 +6359,14 @@ class SettingsDialog(tk.Toplevel):
         self._page_frames: dict[str, tk.Frame] = {}
         self._nav_btns: dict[str, tk.Button] = {}
         self._cur_page = ""
+        self._initial_page = page or "ai"
+        self._cloud_tab = getattr(master, "tab_cloud", None)
+        try:
+            self._cloud_cfg = (self._cloud_tab.aliyun.snapshot()["config"]
+                               if self._cloud_tab is not None
+                               else cloud.load_config(self.app_dir))
+        except Exception:
+            self._cloud_cfg = cloud.load_config(self.app_dir)
 
         head = tk.Frame(self, bg=BG, padx=18, pady=12)
         head.pack(side="top", fill="x")
@@ -6255,12 +6404,13 @@ class SettingsDialog(tk.Toplevel):
         self._host.pack(side="left", fill="both", expand=True)
 
         self._build_ai_page()
+        self._build_cloud_page()
         self._build_buttons_page()
         self._build_intervals_page()
         self._build_ftest_page()
         self._build_log_page()
         self._build_update_page()
-        self.show_page("ai")
+        self.show_page(self._initial_page if self._initial_page in self._page_frames else "ai")
 
         self.geometry("1080x700")
         self.minsize(900, 560)
@@ -6372,7 +6522,174 @@ class SettingsDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 9), wraplength=520, justify="left"
                  ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 4))
 
-    # -------------------------------------------------- 页 2：主页快捷按钮
+    # -------------------------------------------------- 页 2：阿里云采集
+    def _build_cloud_page(self) -> None:
+        """右上角设置 → 阿里云采集：连接与全局参数（原云采集页顶部已移到这里）。"""
+        p = self._new_page("cloud")
+        cfg = self._cloud_cfg or {}
+
+        def _vals(defaults: list[str], cur) -> list[str]:
+            out = list(defaults)
+            s = str(cur if cur is not None else "").strip()
+            if s and s not in out:
+                out.append(s)
+            return out
+
+        self.cv_instance = tk.StringVar(value=str(cfg.get("instance_id") or ""))
+        self.cv_region = tk.StringVar(value=_region_display(str(cfg.get("region_id") or "cn-shanghai")))
+        self.cv_product_key = tk.StringVar(value=str(cfg.get("product_key") or ""))
+        self.cv_product_name = tk.StringVar(value=str(cfg.get("product_name") or ""))
+        self.cv_chrome = tk.StringVar(value=str(cfg.get("chrome_path") or ""))
+        self.cv_profile = tk.StringVar(value=str(cfg.get("profile_dir") or ""))
+        self.cv_port = tk.StringVar(value=str(cfg.get("port") or 9222))
+        self.cv_conc = tk.StringVar(value=str(cfg.get("concurrency") or 2))
+        self.cv_rps = tk.StringVar(value=str(cfg.get("max_rps") or 2.0))
+        self.cv_interval = tk.StringVar(value=str(cfg.get("interval_sec") or 300))
+        self.cv_lookback = tk.StringVar(value=str(cfg.get("lookback_min") or 15))
+        self.cv_auto = tk.BooleanVar(value=bool(cfg.get("auto_start", False)))
+        self._cloud_vars = {
+            "instance_id": self.cv_instance, "region_id": self.cv_region,
+            "product_key": self.cv_product_key, "product_name": self.cv_product_name,
+            "chrome_path": self.cv_chrome, "profile_dir": self.cv_profile,
+            "port": self.cv_port, "concurrency": self.cv_conc, "max_rps": self.cv_rps,
+            "interval_sec": self.cv_interval, "lookback_min": self.cv_lookback,
+            "auto_start": self.cv_auto,
+        }
+
+        def label(row: int, col: int, text: str) -> None:
+            tk.Label(p, text=text, bg=BG, fg=INK, font=UI
+                     ).grid(row=row, column=col, sticky="e", padx=(4, 3), pady=4)
+
+        tk.Label(p, text="连接与全局参数（账号密码可在「④ 阿里云采集」页登录时选择加密保存；"
+                         "后台无界面登录，支持手机短信验证）",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), anchor="w"
+                 ).grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 8))
+        label(1, 0, "实例 ID")
+        ttk.Entry(p, textvariable=self.cv_instance, width=22).grid(
+            row=1, column=1, sticky="w", padx=(0, 10), pady=4)
+        label(1, 2, "产品 ProductKey")
+        ttk.Entry(p, textvariable=self.cv_product_key, width=18).grid(
+            row=1, column=3, sticky="w", padx=(0, 10), pady=4)
+        label(1, 4, "产品名称（备注）")
+        ttk.Entry(p, textvariable=self.cv_product_name, width=18).grid(
+            row=1, column=5, sticky="w", pady=4)
+
+        label(2, 0, "区域")
+        self.cv_cb_region = ttk.Combobox(
+            p, textvariable=self.cv_region,
+            values=_vals([_region_display(c) for c, _x in ALIYUN_REGION_CHOICES],
+                         self.cv_region.get()),
+            width=24, state="readonly")
+        self.cv_cb_region.grid(row=2, column=1, sticky="w", padx=(0, 10), pady=4)
+        label(2, 2, "调试端口")
+        ttk.Entry(p, textvariable=self.cv_port, width=8).grid(
+            row=2, column=3, sticky="w", padx=(0, 10), pady=4)
+        ttk.Checkbutton(p, text="打开阿里云页时自动启动定时采集", variable=self.cv_auto
+                        ).grid(row=2, column=4, columnspan=2, sticky="w", pady=4)
+
+        label(3, 0, "Chrome 路径")
+        tk.Entry(p, textvariable=self.cv_chrome, width=52, font=UI, relief="solid",
+                 bd=1, bg="white").grid(row=3, column=1, columnspan=4, sticky="ew", padx=(0, 8), pady=4)
+        ttk.Button(p, text="浏览…", command=self._browse_cloud_chrome
+                   ).grid(row=3, column=5, sticky="w", pady=4)
+        label(4, 0, "专用配置目录")
+        tk.Entry(p, textvariable=self.cv_profile, width=52, font=UI, relief="solid",
+                 bd=1, bg="white").grid(row=4, column=1, columnspan=4, sticky="ew", padx=(0, 8), pady=4)
+        ttk.Button(p, text="浏览…", command=self._browse_cloud_profile
+                   ).grid(row=4, column=5, sticky="w", pady=4)
+
+        label(5, 0, "并发")
+        self.cv_cb_conc = ttk.Combobox(
+            p, textvariable=self.cv_conc,
+            values=_vals(["1", "2", "3", "4", "5", "6", "7", "8"], self.cv_conc.get()),
+            width=6, state="readonly")
+        self.cv_cb_conc.grid(row=5, column=1, sticky="w", padx=(0, 10), pady=4)
+        label(5, 2, "限速(次/秒)")
+        self.cv_cb_rps = ttk.Combobox(
+            p, textvariable=self.cv_rps,
+            values=_vals(["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"],
+                         self.cv_rps.get()),
+            width=6, state="readonly")
+        self.cv_cb_rps.grid(row=5, column=3, sticky="w", padx=(0, 10), pady=4)
+        label(5, 4, "默认周期(秒)")
+        self.cv_cb_interval = ttk.Combobox(
+            p, textvariable=self.cv_interval,
+            values=_vals(["60", "120", "300", "600", "900", "1800", "3600"],
+                         self.cv_interval.get()),
+            width=8, state="readonly")
+        self.cv_cb_interval.grid(row=5, column=5, sticky="w", pady=4)
+
+        label(6, 0, "默认回溯(分钟)")
+        self.cv_cb_lookback = ttk.Combobox(
+            p, textvariable=self.cv_lookback,
+            values=_vals(["5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"],
+                         self.cv_lookback.get()),
+            width=8, state="readonly")
+        self.cv_cb_lookback.grid(row=6, column=1, sticky="w", pady=4)
+        tk.Label(p, text="账号密码登录、检测登录和设备清单仍在「④ 阿里云采集」页；保存后立即应用。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), anchor="w"
+                 ).grid(row=7, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        p.columnconfigure(1, weight=1)
+
+    def _browse_cloud_chrome(self) -> None:
+        p = filedialog.askopenfilename(
+            title="选择 Chrome / Edge 可执行文件",
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")], parent=self)
+        if p:
+            self.cv_chrome.set(p)
+
+    def _browse_cloud_profile(self) -> None:
+        p = filedialog.askdirectory(
+            title="选择专用 Chrome 用户数据目录",
+            initialdir=self.cv_profile.get() or str(self.app_dir), parent=self)
+        if p:
+            self.cv_profile.set(p)
+
+    def _save_cloud_page(self) -> None:
+        """读取设置页的阿里云参数并写回配置/运行中的采集器。"""
+        try:
+            port = int(str(self.cv_port.get()).strip())
+            conc = int(str(self.cv_conc.get()).strip())
+            rps = float(str(self.cv_rps.get()).strip())
+            interval = int(float(str(self.cv_interval.get()).strip()))
+            lookback = int(str(self.cv_lookback.get()).strip())
+        except Exception as exc:
+            raise ValueError(f"端口/并发/限速/周期必须是数字：{exc}") from exc
+        if not 1024 <= port <= 65535:
+            raise ValueError("调试端口要在 1024~65535 之间")
+        if not 1 <= conc <= 8:
+            raise ValueError("并发要在 1~8 之间")
+        if rps <= 0:
+            raise ValueError("限速必须大于 0")
+        if interval <= 0:
+            raise ValueError("默认周期必须大于 0")
+        if not 1 <= lookback <= 1440:
+            raise ValueError("默认回溯要在 1~1440 分钟之间")
+        if self._cloud_tab is not None and hasattr(self._cloud_tab, "aliyun"):
+            cfg = self._cloud_tab.aliyun.snapshot()["config"]
+        else:
+            cfg = cloud.load_config(self.app_dir)
+        cfg.update({
+            "instance_id": self.cv_instance.get().strip(),
+            "region_id": _region_code(self.cv_region.get()),
+            "product_key": self.cv_product_key.get().strip(),
+            "product_name": self.cv_product_name.get().strip(),
+            "chrome_path": self.cv_chrome.get().strip(),
+            "profile_dir": self.cv_profile.get().strip(),
+            "port": port,
+            "concurrency": conc,
+            "max_rps": rps,
+            "interval_sec": interval,
+            "lookback_min": lookback,
+            "auto_start": bool(self.cv_auto.get()),
+        })
+        if self._cloud_tab is not None and hasattr(self._cloud_tab, "aliyun"):
+            self._cloud_tab.aliyun.update_config(cfg)
+            self._cloud_tab.reload_config()
+        else:
+            cloud.save_config(self.app_dir, cfg)
+
+    # -------------------------------------------------- 页 3：主页快捷按钮
     def _build_buttons_page(self) -> None:
         p = self._new_page("buttons")
         tk.Label(p, text="主页顶部「发送目标」行上的快捷按钮（可增删、排序、修改，点「保存」生效）。",
@@ -6750,7 +7067,9 @@ class SettingsDialog(tk.Toplevel):
 
     def save(self) -> None:
         cfg = self._collect()
-        if not cfg["base_url"] or not cfg["model"]:
+        cloud_page = self._cur_page == "cloud"
+        ai_incomplete = not cfg["base_url"] or not cfg["model"]
+        if ai_incomplete and not cloud_page:
             messagebox.showwarning("还差一点", "接口地址和模型都要填。", parent=self)
             return
         try:
@@ -6758,7 +7077,13 @@ class SettingsDialog(tk.Toplevel):
         except ValueError as exc:
             messagebox.showwarning("命令间隔有误", str(exc), parent=self)
             return
-        ai_bridge.save_config(self.cfg_path, cfg)
+        try:
+            self._save_cloud_page()
+        except Exception as exc:                       # noqa: BLE001
+            messagebox.showwarning("保存失败", f"阿里云采集设置保存失败：{exc}", parent=self)
+            return
+        if not ai_incomplete:
+            ai_bridge.save_config(self.cfg_path, cfg)
         try:
             self._ftest_apply()
             dk.save_home_buttons(self.app_dir / "配置" / "主页快捷按钮.json", self._home_btns)
@@ -6766,7 +7091,7 @@ class SettingsDialog(tk.Toplevel):
             dk.save_ftest_map(self.app_dir / "配置" / "功能测试.json", self._ftest_map)
             self._cmd_intervals = intv
         except Exception as exc:                       # noqa: BLE001
-            messagebox.showwarning("保存失败", f"AI 设置已保存，但快捷按钮/命令间隔/功能测试没存上：{exc}",
+            messagebox.showwarning("保存失败", f"设置已保存，但快捷按钮/命令间隔/功能测试没存上：{exc}",
                                    parent=self)
         if self.on_saved:
             self.on_saved()
@@ -8366,11 +8691,45 @@ class LogTab(ttk.Frame):
             pass
 
 
+def _parse_device_batch(text: str, default_pk: str = "", default_name: str = "") -> tuple[list[dict], list[str]]:
+    """解析批量添加设备文本：每行可写 `设备号 [ProductKey] [产品名称]`。
+
+    多台设备可用换行或分号分隔；已去重（ProductKey+DeviceName 忽略大小写）。
+    """
+    items: list[dict] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    for raw_line in re.split(r"[\r\n;；]+", str(text or "")):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p for p in re.split(r"[\s,，\t]+", line) if p]
+        if not parts:
+            continue
+        dev = parts[0].strip()
+        pk = parts[1].strip() if len(parts) >= 2 else str(default_pk or "").strip()
+        pname = (" ".join(parts[2:]).strip() if len(parts) >= 3
+                 else str(default_name or "").strip())
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", dev):
+            errors.append(f"设备号含非法字符：{dev}")
+            continue
+        if not pk:
+            errors.append(f"{dev} 缺少 ProductKey")
+            continue
+        key = f"{pk}|{dev}".lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"device": dev, "product_key": pk, "product_name": pname,
+                      "enabled": True})
+    return items, errors
+
+
 class CloudDeviceDialog(tk.Toplevel):
     """新增/编辑一台阿里云物联网设备（每台独立周期与回溯窗口）。"""
 
     def __init__(self, parent: tk.Misc, device: dict | None = None,
-                 defaults: dict | None = None):
+                 defaults: dict | None = None, product_keys: list[str] | None = None):
         super().__init__(parent)
         self.title("编辑采集设备" if device else "添加采集设备")
         self.configure(bg=BG)
@@ -8403,7 +8762,17 @@ class CloudDeviceDialog(tk.Toplevel):
             return cb
 
         self.ent_device = add_row(0, "设备号（DeviceName）", initial.get("device", ""), 38)
-        self.ent_pk = add_row(1, "产品 ProductKey", initial.get("product_key", ""), 38)
+        tk.Label(box, text="产品 ProductKey", bg=CARD, fg=INK, font=UI, anchor="e", width=15
+                 ).grid(row=1, column=0, sticky="e", padx=(8, 6), pady=5)
+        self.ent_pk = ttk.Combobox(box, width=36, font=UI)
+        pks = [str(x).strip() for x in (product_keys or []) if str(x).strip()]
+        cur_pk = str(initial.get("product_key", "") or "").strip()
+        if cur_pk and cur_pk not in pks:
+            pks.insert(0, cur_pk)
+        self.ent_pk.configure(values=pks)
+        if cur_pk:
+            self.ent_pk.set(cur_pk)
+        self.ent_pk.grid(row=1, column=1, sticky="w", padx=(0, 12), pady=5)
         self.ent_pname = add_row(2, "产品名称（备注）", initial.get("product_name", ""), 38)
         self.ent_interval = add_combo(
             3, "拉取周期（秒）", initial.get("interval_sec", 300),
@@ -8474,6 +8843,128 @@ class CloudDeviceDialog(tk.Toplevel):
         self.destroy()
 
 
+class CloudBatchAddDialog(tk.Toplevel):
+    """批量添加阿里云设备：支持粘贴多行设备号，共用一个 ProductKey 或每行指定。"""
+
+    def __init__(self, parent: tk.Misc, default_pk: str = "", default_name: str = "",
+                 default_interval: int = 300, default_lookback: int = 15,
+                 product_keys: list[str] | None = None):
+        super().__init__(parent)
+        self.title("批量添加采集设备")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.result: dict | None = None
+
+        box = tk.Frame(self, bg=CARD, highlightbackground=GRID, highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=10, pady=10)
+        tk.Label(box, text="设备号清单（每行一台；可写：设备号 [ProductKey] [产品名称]）",
+                 bg=CARD, fg=INK, font=UI, anchor="w").grid(
+                     row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 2))
+        self.txt = tk.Text(box, width=62, height=9, font=("Consolas", 10), relief="solid", bd=1)
+        self.txt.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=2)
+
+        def add_combo(row: int, label: str, value, values: list[str], width: int = 16):
+            tk.Label(box, text=label, bg=CARD, fg=INK, font=UI, anchor="e"
+                     ).grid(row=row, column=0, sticky="e", padx=(8, 6), pady=4)
+            cb = ttk.Combobox(box, width=width, font=UI, values=values)
+            _set_combo_value(cb, values, value)
+            cb.grid(row=row, column=1, sticky="w", padx=(0, 8), pady=4)
+            return cb
+
+        tk.Label(box, text="默认 ProductKey", bg=CARD, fg=INK, font=UI, anchor="e"
+                 ).grid(row=2, column=0, sticky="e", padx=(8, 6), pady=4)
+        self.cb_pk = ttk.Combobox(box, width=34, font=UI)
+        pks = [str(x).strip() for x in (product_keys or []) if str(x).strip()]
+        dpk = str(default_pk or "").strip()
+        if dpk and dpk not in pks:
+            pks.insert(0, dpk)
+        self.cb_pk.configure(values=pks)
+        if dpk:
+            self.cb_pk.set(dpk)
+        self.cb_pk.grid(row=2, column=1, sticky="w", padx=(0, 8), pady=4)
+
+        tk.Label(box, text="默认产品名称", bg=CARD, fg=INK, font=UI, anchor="e"
+                 ).grid(row=3, column=0, sticky="e", padx=(8, 6), pady=4)
+        self.ent_pname = ttk.Entry(box, width=36, font=UI)
+        if default_name:
+            self.ent_pname.insert(0, str(default_name))
+        self.ent_pname.grid(row=3, column=1, sticky="w", padx=(0, 8), pady=4)
+
+        self.cb_interval = add_combo(4, "拉取周期（秒）", default_interval,
+                                     ["5", "10", "15", "30", "60", "120", "300", "600", "900",
+                                      "1800", "3600", "7200"], 14)
+        self.cb_lookback = add_combo(5, "回溯窗口（分钟）", default_lookback,
+                                     ["1", "5", "10", "15", "30", "60", "120", "240", "360",
+                                      "720", "1440"], 14)
+        self.var_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="启用新添加的设备", variable=self.var_enabled
+                        ).grid(row=6, column=1, sticky="w", padx=2, pady=(4, 2))
+        tk.Label(box, text="示例：PD01000000000002  或  PD01000000000002 g4mtFIiH3hW PD01\n"
+                           "行内第二列是 ProductKey，第三列及之后是产品名称；也可直接在表格里粘贴。\n"
+                           "已存在的设备（同 ProductKey+DeviceName）会自动跳过。",
+                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8), justify="left"
+                 ).grid(row=7, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 6))
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="从剪贴板粘贴", command=self._paste
+                   ).pack(side="left")
+        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(btns, text="解析并添加", command=self._ok
+                   ).pack(side="right", padx=(0, 8))
+        self.txt.focus_set()
+        self.bind("<Escape>", lambda _e: self.destroy())
+        try:
+            self.update_idletasks()
+            pw = parent.winfo_toplevel()
+            x = pw.winfo_rootx() + max(0, (pw.winfo_width() - self.winfo_width()) // 2)
+            y = pw.winfo_rooty() + max(0, (pw.winfo_height() - self.winfo_height()) // 2)
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        self.grab_set()
+
+    def _paste(self) -> None:
+        try:
+            s = self.clipboard_get()
+        except Exception:
+            s = ""
+        if s:
+            self.txt.delete("1.0", "end")
+            self.txt.insert("1.0", s)
+
+    def _ok(self) -> None:
+        try:
+            interval = int(float(self.cb_interval.get().strip()))
+            lookback = int(float(self.cb_lookback.get().strip()))
+        except ValueError:
+            messagebox.showwarning("批量添加", "拉取周期和回溯窗口必须是整数", parent=self)
+            return
+        if not (5 <= interval <= 86400):
+            messagebox.showwarning("批量添加", "拉取周期必须在 5–86400 秒之间", parent=self)
+            return
+        if not (1 <= lookback <= 1440):
+            messagebox.showwarning("批量添加", "回溯窗口必须在 1–1440 分钟之间", parent=self)
+            return
+        text = self.txt.get("1.0", "end")
+        items, errors = _parse_device_batch(text, self.cb_pk.get().strip(),
+                                             self.ent_pname.get().strip())
+        if errors:
+            messagebox.showwarning("批量添加", "\n".join(errors[:8]) +
+                                   ("\n…" if len(errors) > 8 else ""), parent=self)
+            return
+        if not items:
+            messagebox.showwarning("批量添加", "请至少输入一个设备号", parent=self)
+            return
+        for it in items:
+            it["interval_sec"] = interval
+            it["lookback_min"] = lookback
+            it["enabled"] = bool(self.var_enabled.get())
+        self.result = {"items": items}
+        self.destroy()
+
+
 class CloudTab(ttk.Frame):
     """④ 阿里云采集：在软件内输入账号密码后台登录，拉取物联网平台日志并入库。"""
 
@@ -8497,29 +8988,8 @@ class CloudTab(ttk.Frame):
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
-        style = self.app
-        cfg_frame = tk.LabelFrame(
-            self, text="连接与全局参数（账号密码可在本机加密保存；后台无界面登录，支持手机短信验证）",
-            bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=5)
-        cfg_frame.pack(fill="x")
-
-        def entry(row: int, col: int, label: str, var: tk.StringVar, width: int = 18) -> ttk.Entry:
-            tk.Label(cfg_frame, text=label, bg=BG, fg=INK, font=UI
-                     ).grid(row=row, column=col, sticky="e", padx=(4, 3), pady=3)
-            ent = tk.Entry(cfg_frame, textvariable=var, width=width, font=UI,
-                           relief="solid", bd=1, bg="white")
-            ent.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=3)
-            return ent
-
-        def combo(row: int, col: int, label: str, var: tk.StringVar,
-                  values: list[str], width: int = 10) -> ttk.Combobox:
-            tk.Label(cfg_frame, text=label, bg=BG, fg=INK, font=UI
-                     ).grid(row=row, column=col, sticky="e", padx=(4, 3), pady=3)
-            cb = ttk.Combobox(cfg_frame, textvariable=var, values=values,
-                              width=width, state="readonly")
-            cb.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=3)
-            return cb
-
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x")
         self.var_instance = tk.StringVar()
         self.var_region = tk.StringVar()
         self.var_product_key = tk.StringVar()
@@ -8548,47 +9018,21 @@ class CloudTab(ttk.Frame):
             login_hint = "未检测登录；首次使用请点击「账号密码登录」"
         self.var_login_status = tk.StringVar(value=login_hint)
         self.var_running = tk.StringVar(value="定时采集：未启动")
-
-        entry(0, 0, "实例 ID", self.var_instance, 20)
-        entry(0, 2, "产品 ProductKey", self.var_product_key, 16)
-        entry(0, 4, "产品名称（备注）", self.var_product_name, 16)
-        self.cb_region = combo(
-            0, 6, "区域", self.var_region,
-            [_region_display(code) for code, _label in ALIYUN_REGION_CHOICES], 20)
-
-        entry(1, 0, "Chrome 路径", self.var_chrome, 34)
-        ttk.Button(cfg_frame, text="浏览…", command=self._browse_chrome
-                   ).grid(row=1, column=1, sticky="w", padx=(0, 8), pady=3)
-        entry(1, 2, "专用配置目录", self.var_profile, 30)
-        ttk.Button(cfg_frame, text="浏览…", command=self._browse_profile
-                   ).grid(row=1, column=3, sticky="w", padx=(0, 8), pady=3)
-
-        entry(2, 0, "调试端口", self.var_port, 5)
-        self.cb_conc = combo(2, 2, "并发", self.var_conc,
-                             ["1", "2", "3", "4", "5", "6", "7", "8"], 4)
-        self.cb_rps = combo(2, 4, "限速(次/秒)", self.var_rps,
-                            ["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"], 5)
-        self.cb_g_interval = combo(
-            2, 6, "默认周期(秒)", self.var_g_interval,
-            ["60", "120", "300", "600", "900", "1800", "3600"], 7)
-        self.cb_g_lookback = combo(
-            2, 8, "默认回溯(分钟)", self.var_g_lookback,
-            ["5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"], 7)
-
-        row3 = tk.Frame(cfg_frame, bg=BG)
-        row3.grid(row=3, column=0, columnspan=10, sticky="ew", pady=(3, 0))
-        ttk.Checkbutton(row3, text="打开本页时自动启动定时采集", variable=self.var_auto
-                        ).pack(side="left", padx=(4, 10))
-        ttk.Button(row3, text="保存配置", command=self._on_save).pack(side="left", padx=(0, 6))
+        row3 = tk.Frame(top, bg=BG)
+        row3.pack(fill="x", pady=(0, 2))
         ttk.Button(row3, text="账号密码登录", command=self._on_open_login).pack(side="left", padx=(0, 6))
         ttk.Button(row3, text="检测登录", command=self._on_check_login).pack(side="left", padx=(0, 6))
         ttk.Button(row3, text="打开阿里云项目目录", command=self._open_project_dir
                    ).pack(side="left", padx=(0, 6))
+        ttk.Button(row3, text="⚙ 全局设置…", command=self._open_settings
+                   ).pack(side="left", padx=(0, 6))
         tk.Label(row3, textvariable=self.var_running, bg=BG, fg="#0B5FA5",
                  font=("Microsoft YaHei UI", 8, "bold")).pack(side="right", padx=4)
-        tk.Label(cfg_frame, textvariable=self.var_login_status, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8), anchor="w"
-                 ).grid(row=4, column=0, columnspan=10, sticky="w", padx=4, pady=(1, 1))
+        tk.Label(top, text="实例 ID、ProductKey、区域、Chrome 路径、并发/限速和默认周期等全局参数，"
+                           "请到右上角「⚙ 设置 → 阿里云采集」中修改。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", padx=2, pady=(0, 1))
+        tk.Label(top, textvariable=self.var_login_status, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", padx=2, pady=(0, 5))
 
         dev_frame = tk.LabelFrame(
             self, text="采集设备（可逐台启用/停用；每台有独立拉取周期和回溯窗口）",
@@ -8597,7 +9041,8 @@ class CloudTab(ttk.Frame):
         bar = tk.Frame(dev_frame, bg=BG)
         bar.pack(fill="x", pady=(0, 4))
         for text, cmd in (
-            ("＋ 添加设备", self._add_device),
+            ("＋ 单个添加", self._add_device),
+            ("批量添加…", self._add_batch_devices),
             ("编辑选中", self._edit_device),
             ("删除选中", self._delete_device),
             ("启用/停用", self._toggle_device),
@@ -8636,7 +9081,7 @@ class CloudTab(ttk.Frame):
         self.tree.bind("<Double-1>", lambda _e: self._edit_device())
 
         ev_frame = tk.LabelFrame(
-            self, text="云采集事件（原始报文 JSON 存档：阿里云采集/数据/阿里云原始/<MessageId>.json）",
+            self, text="云采集事件（原始报文 JSON 存档：阿里云采集/<设备号>/数据/阿里云原始/<MessageId>.json）",
             bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"), padx=6, pady=5)
         ev_frame.pack(fill="both", expand=True, pady=(6, 0))
         self.log_text = tk.Text(ev_frame, height=11, bg="#0B1622", fg="#DDE7F3",
@@ -8664,19 +9109,31 @@ class CloudTab(ttk.Frame):
         self.var_g_lookback.set(str(cfg.get("lookback_min", 15)))
         self.var_auto.set(bool(cfg.get("auto_start", False)))
         self.var_running.set("定时采集：运行中" if self.aliyun.is_running() else "定时采集：未启动")
-        for cb, var, vals in (
-                (self.cb_region, self.var_region,
-                 [_region_display(code) for code, _l in ALIYUN_REGION_CHOICES]),
-                (self.cb_conc, self.var_conc, ["1", "2", "3", "4", "5", "6", "7", "8"]),
-                (self.cb_rps, self.var_rps, ["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"]),
-                (self.cb_g_interval, self.var_g_interval,
-                 ["60", "120", "300", "600", "900", "1800", "3600"]),
-                (self.cb_g_lookback, self.var_g_lookback,
-                 ["5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"])):
-            try:
-                _set_combo_value(cb, vals, var.get())
-            except Exception:                      # noqa: BLE001
-                pass
+
+    def reload_config(self) -> None:
+        """设置页保存后刷新本页配置显示与设备列表。"""
+        self._load_vars()
+        self._refresh_buttons()
+        self._refresh_tree()
+        self._reload_projects_if_needed()
+
+    def _known_product_keys(self) -> list[str]:
+        cfg = self.aliyun.snapshot().get("config", {})
+        out: list[str] = []
+        for d in cfg.get("devices") or []:
+            pk = str(d.get("product_key") or "").strip()
+            if pk and pk not in out:
+                out.append(pk)
+        pk = str(cfg.get("product_key") or "").strip()
+        if pk and pk not in out:
+            out.insert(0, pk)
+        return out
+
+    def _open_settings(self) -> None:
+        try:
+            self.app.open_settings(page="cloud")
+        except TypeError:
+            self.app.open_settings()
 
     @staticmethod
     def _int_var(var: tk.StringVar, default: int) -> int:
@@ -8749,14 +9206,16 @@ class CloudTab(ttk.Frame):
         return sel[0] if sel else ""
 
     def _add_device(self) -> None:
+        snap_cfg = self.aliyun.snapshot()["config"]
         defaults = {
-            "product_key": self.var_product_key.get().strip(),
-            "product_name": self.var_product_name.get().strip(),
-            "interval_sec": self._int_var(self.var_g_interval, 300),
-            "lookback_min": self._int_var(self.var_g_lookback, 15),
+            "product_key": str(snap_cfg.get("product_key") or "").strip(),
+            "product_name": str(snap_cfg.get("product_name") or "").strip(),
+            "interval_sec": int(snap_cfg.get("interval_sec") or 300),
+            "lookback_min": int(snap_cfg.get("lookback_min") or 15),
             "enabled": True,
         }
-        dlg = CloudDeviceDialog(self, defaults=defaults)
+        dlg = CloudDeviceDialog(self, defaults=defaults,
+                                product_keys=self._known_product_keys())
         self.wait_window(dlg)
         if not dlg.result:
             return
@@ -8767,15 +9226,57 @@ class CloudTab(ttk.Frame):
             messagebox.showwarning("添加设备", "该设备（同一 ProductKey + DeviceName）已存在", parent=self)
             return
         devices.append(dev)
-        cfg = self._build_config()
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
         cfg["devices"] = devices
         try:
             self.aliyun.update_config(cfg)
             self.var_login_status.set("设备已添加并保存")
+            self._reload_projects_if_needed()
             self._refresh_tree(force=True)
             self.tree.selection_set(key)
         except Exception as exc:
             messagebox.showerror("添加设备", str(exc), parent=self)
+
+    def _add_batch_devices(self) -> None:
+        snap_cfg = self.aliyun.snapshot()["config"]
+        dlg = CloudBatchAddDialog(
+            self,
+            default_pk=str(snap_cfg.get("product_key") or ""),
+            default_name=str(snap_cfg.get("product_name") or ""),
+            default_interval=int(snap_cfg.get("interval_sec") or 300),
+            default_lookback=int(snap_cfg.get("lookback_min") or 15),
+            product_keys=self._known_product_keys())
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        devices = self._get_devices()
+        existing = {cloud._device_key(d) for d in devices}
+        added: list[str] = []
+        skipped = 0
+        for item in dlg.result.get("items") or []:
+            key = cloud._device_key(item)
+            if key in existing:
+                skipped += 1
+                continue
+            existing.add(key)
+            devices.append(item)
+            added.append(key.split("|")[-1])
+        if not added:
+            messagebox.showinfo("批量添加", "输入的设备都已存在，没有新增设备。", parent=self)
+            return
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
+        cfg["devices"] = devices
+        try:
+            self.aliyun.update_config(cfg)
+            self._reload_projects_if_needed()
+            self.var_login_status.set(f"已批量添加 {len(added)} 台设备" +
+                                      (f"，跳过已有 {skipped} 台" if skipped else ""))
+            self._refresh_tree(force=True)
+            messagebox.showinfo("批量添加", f"已添加 {len(added)} 台设备" +
+                                (f"，跳过已存在 {skipped} 台。" if skipped else "。") +
+                                "\n对应设备子项目已创建。", parent=self)
+        except Exception as exc:
+            messagebox.showerror("批量添加", str(exc), parent=self)
 
     def _edit_device(self) -> None:
         key = self._selected_key()
@@ -8787,7 +9288,8 @@ class CloudTab(ttk.Frame):
         if idx < 0:
             return
         old = devices[idx]
-        dlg = CloudDeviceDialog(self, device=old)
+        dlg = CloudDeviceDialog(self, device=old,
+                                product_keys=self._known_product_keys())
         self.wait_window(dlg)
         if not dlg.result:
             return
@@ -8797,11 +9299,12 @@ class CloudTab(ttk.Frame):
             messagebox.showwarning("编辑设备", "修改后的设备与另一台设备重复", parent=self)
             return
         devices[idx] = new
-        cfg = self._build_config()
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
         cfg["devices"] = devices
         try:
             self.aliyun.update_config(cfg)
             self.var_login_status.set("设备已保存")
+            self._reload_projects_if_needed()
             self._refresh_tree(force=True)
             self.tree.selection_set(new_key)
         except Exception as exc:
@@ -8816,9 +9319,10 @@ class CloudTab(ttk.Frame):
                                   "（已拉取的数据与原始报文会保留）", parent=self):
             return
         devices = [d for d in self._get_devices() if cloud._device_key(d) != key]
-        cfg = self._build_config()
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
         cfg["devices"] = devices
         self.aliyun.update_config(cfg)
+        self._reload_projects_if_needed()
         self._refresh_tree(force=True)
 
     def _toggle_device(self) -> None:
@@ -8830,7 +9334,7 @@ class CloudTab(ttk.Frame):
             if cloud._device_key(d) == key:
                 d["enabled"] = not bool(d.get("enabled", True))
                 break
-        cfg = self._build_config()
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
         cfg["devices"] = devices
         self.aliyun.update_config(cfg)
         self._refresh_tree()
@@ -8854,8 +9358,7 @@ class CloudTab(ttk.Frame):
             pass
 
     def _on_open_login(self) -> None:
-        if not self._save_config(silent=True):
-            return
+        self._load_vars()
         old = getattr(self, "_login_dialog", None)
         if old is not None:
             try:
@@ -9293,16 +9796,30 @@ class CloudTab(ttk.Frame):
 
     def _reload_projects_if_needed(self) -> None:
         try:
-            names = {p.get("name") for p in self.app.project_store.projects}
-            if cloud.CLOUD_PROJECT_NAME not in names:
-                self.aliyun.ensure_project()
+            before = len(self.app.project_store.projects)
+            self.aliyun.ensure_project()
+            store = self.app.project_store
+            cids = cloud.cloud_parent_ids(store)
+            after = len(store.projects)
+            for pid in cids:
+                if store.children(pid):
+                    self.app._expanded_projects.add(pid)
+            cur_id = str(self.app.current_project.get("id") or "")
+            if cur_id in cids and store.children(cur_id):
+                pick = self.app._preferred_cloud_child(cur_id)
+                if pick is not None:
+                    self.app.switch_project(pick["id"])
+                    return
+            if after != before or not cids:
+                self.app._reload_projects()
+            else:
+                # 子项目内容/名称可能变化，刷新树结构以显示新增设备节点
                 self.app._reload_projects()
         except Exception:
             pass
 
     def _on_start(self) -> None:
-        if not self._save_config(silent=True):
-            return
+        self._load_vars()
         try:
             self.aliyun.start()
             self.var_running.set("定时采集：运行中")
@@ -9319,8 +9836,7 @@ class CloudTab(ttk.Frame):
         self._refresh_buttons()
 
     def _on_trigger_all(self) -> None:
-        if not self._save_config(silent=True):
-            return
+        self._load_vars()
         try:
             started = self.aliyun.trigger_now()
             if started:
@@ -9337,8 +9853,7 @@ class CloudTab(ttk.Frame):
         if not key:
             messagebox.showinfo("立即拉取", "请先选择一台设备", parent=self)
             return
-        if not self._save_config(silent=True):
-            return
+        self._load_vars()
         try:
             started = self.aliyun.trigger_device(key)
             if started:
