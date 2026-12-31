@@ -33,7 +33,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.12 · 2026-12-31"
+APP_VERSION = "v2.13 · 2026-12-31"
 
 # 常用选项（选择框；旧配置里列表外的值也会自动补进候选项并保留）
 BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400",
@@ -8970,6 +8970,340 @@ class CloudBatchAddDialog(tk.Toplevel):
         self.destroy()
 
 
+class CloudDeviceListDialog(tk.Toplevel):
+    """从阿里云实例读取全部产品/设备列表，勾选后添加为采集设备或立即拉取。"""
+
+    def __init__(self, parent: tk.Misc, loader, existing_keys=None):
+        super().__init__(parent)
+        self.title("云端设备列表")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        try:
+            self.transient(parent.winfo_toplevel())
+        except Exception:
+            pass
+        self.result: dict | None = None
+        self._loader = loader
+        self._existing = set(existing_keys or [])
+        self._products: list[dict] = []
+        self._devices: list[dict] = []
+        self._product_map: dict[str, str] = {}
+        self._checked: set[str] = set()
+        self._rows: dict[str, dict] = {}
+        self._queue: queue.Queue = queue.Queue()
+        self._after_id = None
+        self._closed = False
+        self._loading = False
+
+        box = tk.Frame(self, bg=CARD, highlightbackground=GRID, highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=10, pady=10)
+
+        head = tk.Frame(box, bg=CARD)
+        head.pack(fill="x", padx=8, pady=(8, 2))
+        tk.Label(head, text="阿里云实例设备列表（全部产品）", bg=CARD, fg=INK,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        self.btn_refresh = ttk.Button(head, text="刷新列表", command=self._start_load)
+        self.btn_refresh.pack(side="right")
+
+        filt = tk.Frame(box, bg=CARD)
+        filt.pack(fill="x", padx=8, pady=4)
+        tk.Label(filt, text="搜索", bg=CARD, fg=INK, font=UI).pack(side="left")
+        self.var_search = tk.StringVar()
+        ttk.Entry(filt, textvariable=self.var_search, width=22, font=UI).pack(
+            side="left", padx=(4, 12))
+        self.var_search.trace_add("write", lambda *_a: self._render())
+        tk.Label(filt, text="产品", bg=CARD, fg=INK, font=UI).pack(side="left")
+        self.var_product = tk.StringVar(value="全部产品")
+        self.cb_product = ttk.Combobox(
+            filt, textvariable=self.var_product, state="readonly", width=34, font=UI,
+            values=["全部产品"])
+        self.cb_product.pack(side="left", padx=(4, 12))
+        self.cb_product.bind("<<ComboboxSelected>>", lambda _e: self._render())
+        tk.Label(filt, text="单击行勾选/取消；只读取设备号、ProductKey、产品名称和状态，不保存 DeviceSecret。",
+                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        self.var_status = tk.StringVar(value="正在读取阿里云产品和设备列表…")
+        tk.Label(box, textvariable=self.var_status, bg=CARD, fg=INK,
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(
+                     fill="x", padx=10, pady=(2, 2))
+        self.var_count = tk.StringVar(value="已选 0 台")
+        tk.Label(box, textvariable=self.var_count, bg=CARD, fg="#0B5FA5",
+                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(
+                     fill="x", padx=10, pady=(0, 4))
+
+        wrap = tk.Frame(box, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=8, pady=2)
+        cols = ("pick", "device", "product", "pname", "status", "local")
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", height=17,
+                                 selectmode="browse", style="Treeview")
+        heads = [
+            ("pick", "选择", 58), ("device", "设备号 DeviceName", 230),
+            ("product", "ProductKey", 150), ("pname", "产品名称", 230),
+            ("status", "云端状态", 90), ("local", "本地", 70),
+        ]
+        for cid, label, width in heads:
+            self.tree.heading(cid, text=label)
+            self.tree.column(cid, width=width, minwidth=50,
+                             anchor="w" if cid in ("device", "product", "pname") else "center",
+                             stretch=(cid == "pname"))
+        self.tree.tag_configure("existing", foreground="#6B7280")
+        ysb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+        self.tree.bind("<Button-1>", self._on_click)
+
+        foot = tk.Frame(box, bg=CARD)
+        foot.pack(fill="x", padx=8, pady=(4, 8))
+        self.btn_all = ttk.Button(foot, text="全选当前筛选", command=lambda: self._check_visible(True))
+        self.btn_none = ttk.Button(foot, text="清空选择", command=lambda: self._check_visible(False))
+        self.btn_all.pack(side="left", padx=(0, 6))
+        self.btn_none.pack(side="left")
+        self.btn_cancel = ttk.Button(foot, text="取消", command=self._cancel)
+        self.btn_cancel.pack(side="right")
+        self.btn_pull = ttk.Button(foot, text="添加并立即拉取所选",
+                                   command=lambda: self._confirm(True))
+        self.btn_pull.pack(side="right", padx=(0, 6))
+        self.btn_add = ttk.Button(foot, text="仅添加所选", command=lambda: self._confirm(False))
+        self.btn_add.pack(side="right", padx=(0, 6))
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self._set_buttons(True)
+        try:
+            self.update_idletasks()
+            pw = parent.winfo_toplevel()
+            w = max(960, min(1100, pw.winfo_width() - 80))
+            h = max(560, min(720, pw.winfo_height() - 80))
+            x = pw.winfo_rootx() + max(0, (pw.winfo_width() - w) // 2)
+            y = pw.winfo_rooty() + max(0, (pw.winfo_height() - h) // 2)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            self.geometry("1080x680")
+        self.grab_set()
+        self._start_load()
+        self._poll()
+
+    @staticmethod
+    def _status_text(raw: str) -> str:
+        text = str(raw or "").strip().upper()
+        return {"ONLINE": "在线", "OFFLINE": "离线", "UNACTIVE": "未激活",
+                "DISABLED": "已禁用", "": "—"}.get(text, text)
+
+    def _set_buttons(self, loading: bool) -> None:
+        state = "disabled" if loading else "normal"
+        for btn in (self.btn_refresh, self.btn_all, self.btn_none, self.btn_add, self.btn_pull):
+            try:
+                btn.configure(state=state)
+            except Exception:
+                pass
+
+    def _shutdown(self) -> None:
+        self._closed = True
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _cancel(self) -> None:
+        self.result = None
+        self._shutdown()
+
+    def _start_load(self) -> None:
+        if self._closed or self._loading:
+            return
+        self._loading = True
+        self._products = []
+        self._devices = []
+        self._product_map = {"全部产品": ""}
+        self._checked = set()
+        self._rows = {}
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self.cb_product.configure(values=["全部产品"])
+        self.var_product.set("全部产品")
+        self.var_status.set("正在读取阿里云产品和设备列表…")
+        self.var_count.set("已选 0 台")
+        self._set_buttons(True)
+
+        def worker() -> None:
+            try:
+                data = self._loader(lambda done, total, count, label: self._queue.put(
+                    ("progress", (done, total, count, label))))
+            except Exception as exc:                 # noqa: BLE001
+                self._queue.put(("error", str(exc)))
+            else:
+                self._queue.put(("done", data))
+
+        threading.Thread(target=worker, name="aliyun-device-list", daemon=True).start()
+
+    def _poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                kind, payload = self._queue.get_nowait()
+                if kind == "progress":
+                    done, total, count, label = payload
+                    self.var_status.set(
+                        f"正在读取设备 {done}/{max(1, int(total))} 个产品：{label}"
+                        f"（已获取 {count} 台）…")
+                elif kind == "error":
+                    self._on_load_error(str(payload))
+                elif kind == "done":
+                    self._on_load_done(payload)
+        except queue.Empty:
+            pass
+        if self._closed:
+            return
+        try:
+            self._after_id = self.after(80, self._poll)
+        except Exception:
+            pass
+
+    def _on_load_error(self, msg: str) -> None:
+        self._loading = False
+        self._set_buttons(False)
+        self.var_status.set(f"读取设备列表失败：{msg}")
+        messagebox.showerror("设备列表", f"读取阿里云设备列表失败：\n{msg}", parent=self)
+
+    def _on_load_done(self, data) -> None:
+        data = data if isinstance(data, dict) else {}
+        self._products = [p for p in (data.get("products") or []) if isinstance(p, dict)]
+        seen: set[str] = set()
+        self._devices = []
+        for raw in data.get("devices") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = {
+                "device": str(raw.get("device") or "").strip(),
+                "product_key": str(raw.get("product_key") or "").strip(),
+                "product_name": str(raw.get("product_name") or "").strip(),
+                "status": str(raw.get("status") or "").strip(),
+            }
+            if not item["device"]:
+                continue
+            key = cloud._device_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            self._devices.append(item)
+        choices = ["全部产品"]
+        self._product_map = {"全部产品": ""}
+        for prod in sorted(self._products, key=lambda p: (
+                str(p.get("product_name") or ""), str(p.get("product_key") or ""))):
+            pk = str(prod.get("product_key") or "").strip()
+            if not pk:
+                continue
+            name = str(prod.get("product_name") or "").strip() or pk
+            disp = f"{name}（{pk}）"
+            while disp in self._product_map:
+                disp += " "
+            choices.append(disp)
+            self._product_map[disp] = pk
+        self.cb_product.configure(values=choices)
+        self.var_product.set("全部产品")
+        self._loading = False
+        self._set_buttons(False)
+        existing_n = sum(1 for d in self._devices if cloud._device_key(d) in self._existing)
+        self.var_status.set(
+            f"共读取 {len(self._products)} 个产品、{len(self._devices)} 台设备；"
+            f"其中已在采集列表 {existing_n} 台。单击行勾选，再选择添加或立即拉取。")
+        self._render()
+
+    def _visible_devices(self) -> list[dict]:
+        q = self.var_search.get().strip().casefold()
+        pk = self._product_map.get(self.var_product.get(), "")
+        out = []
+        for d in self._devices:
+            if pk and str(d.get("product_key") or "") != pk:
+                continue
+            if q:
+                hay = " ".join((str(d.get("device") or ""), str(d.get("product_key") or ""),
+                                str(d.get("product_name") or ""))).casefold()
+                if q not in hay:
+                    continue
+            out.append(d)
+        return out
+
+    def _render(self) -> None:
+        if self._closed:
+            return
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._rows = {}
+        for d in self._visible_devices():
+            key = cloud._device_key(d)
+            self._rows[key] = d
+            checked = key in self._checked
+            existing = key in self._existing
+            self.tree.insert(
+                "", "end", iid=key,
+                values=("☑" if checked else "☐", d["device"], d["product_key"],
+                        d.get("product_name") or d["product_key"],
+                        self._status_text(d.get("status") or ""),
+                        "已有" if existing else "新"),
+                tags=("existing",) if existing else ())
+        self._update_count()
+
+    def _update_count(self) -> None:
+        sel = sum(1 for d in self._devices if cloud._device_key(d) in self._checked)
+        self.var_count.set(f"已选 {sel} / {len(self._devices)} 台")
+
+    def _on_click(self, event) -> str | None:
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self._rows:
+            return None
+        key = cloud._device_key(self._rows[iid])
+        if key in self._checked:
+            self._checked.discard(key)
+        else:
+            self._checked.add(key)
+        self.tree.set(iid, "pick", "☑" if key in self._checked else "☐")
+        self._update_count()
+        return "break"
+
+    def _check_visible(self, checked: bool) -> None:
+        if self._loading:
+            return
+        keys = [cloud._device_key(d) for d in self._visible_devices()]
+        if checked:
+            self._checked.update(keys)
+        else:
+            self._checked.difference_update(keys)
+        self._render()
+
+    def _confirm(self, pull: bool) -> None:
+        if self._loading:
+            return
+        selected = [dict(d) for d in self._devices if cloud._device_key(d) in self._checked]
+        if not selected:
+            messagebox.showinfo("设备列表", "请先单击勾选至少一台设备。", parent=self)
+            return
+        if pull and len(selected) > 20:
+            if not messagebox.askyesno(
+                    "设备列表",
+                    f"将添加/提交并立即拉取 {len(selected)} 台设备的日志，可能耗时较长，确定继续？",
+                    parent=self):
+                return
+        self.result = {"devices": selected, "pull": bool(pull)}
+        self._shutdown()
+
+
 class CloudTab(ttk.Frame):
     """④ 阿里云采集：在软件内输入账号密码后台登录，拉取物联网平台日志并入库。"""
 
@@ -9050,6 +9384,7 @@ class CloudTab(ttk.Frame):
         for text, cmd in (
             ("＋ 单个添加", self._add_device),
             ("批量添加…", self._add_batch_devices),
+            ("云端设备列表…", self._on_pick_devices),
             ("编辑选中", self._edit_device),
             ("删除选中", self._delete_device),
             ("启用/停用", self._toggle_device),
@@ -9295,6 +9630,82 @@ class CloudTab(ttk.Frame):
                                 "\n对应设备子项目已创建。", parent=self)
         except Exception as exc:
             messagebox.showerror("批量添加", str(exc), parent=self)
+
+    def _on_pick_devices(self) -> None:
+        """读取云端全部设备列表，勾选后添加为采集设备并可直接提交拉取。"""
+        snapshot_cfg = self.aliyun.snapshot()["config"]
+        existing = {cloud._device_key(d) for d in snapshot_cfg.get("devices", [])}
+
+        def loader(progress):
+            return self.aliyun.list_all_devices(progress=progress)
+
+        try:
+            dlg = CloudDeviceListDialog(self, loader=loader, existing_keys=existing)
+            self.wait_window(dlg)
+            result = dlg.result
+        except Exception as exc:
+            messagebox.showerror("设备列表", str(exc), parent=self)
+            return
+        if not result:
+            return
+        selected = [dict(d) for d in (result.get("devices") or []) if d.get("device")]
+        if not selected:
+            return
+        do_pull = bool(result.get("pull"))
+        cfg = json.loads(json.dumps(self.aliyun.snapshot()["config"]))
+        devices = list(cfg.get("devices") or [])
+        known = {cloud._device_key(d) for d in devices}
+        interval = int(cfg.get("interval_sec") or 300)
+        lookback = int(cfg.get("lookback_min") or 15)
+        added = 0
+        skipped = 0
+        for item in selected:
+            key = cloud._device_key(item)
+            if key in known:
+                skipped += 1
+                continue
+            known.add(key)
+            devices.append({
+                "device": str(item.get("device") or "").strip(),
+                "product_key": str(item.get("product_key") or "").strip(),
+                "product_name": str(item.get("product_name") or "").strip(),
+                "interval_sec": interval,
+                "lookback_min": lookback,
+                "enabled": True,
+            })
+            added += 1
+        try:
+            if added:
+                cfg["devices"] = devices
+                self.aliyun.update_config(cfg)
+                self._reload_projects_if_needed()
+                self._refresh_tree(force=True)
+                try:
+                    self.tree.selection_set(cloud._device_key(selected[0]))
+                except Exception:
+                    pass
+            pulled = 0
+            if do_pull:
+                for item in selected:
+                    key = cloud._device_key(item)
+                    try:
+                        if self.aliyun.trigger_device(key):
+                            pulled += 1
+                    except Exception:
+                        pass
+            parts: list[str] = []
+            if added or skipped:
+                part = f"从云端列表新增 {added} 台"
+                if skipped:
+                    part += f"，已有 {skipped} 台"
+                parts.append(part)
+            if do_pull:
+                parts.append(f"已提交拉取 {pulled} 台")
+            self.var_login_status.set("设备列表：" + "，".join(parts) if parts else "设备列表：没有变化")
+            if not added and not do_pull:
+                messagebox.showinfo("设备列表", "所选设备已全部在采集列表中，无需重复添加。", parent=self)
+        except Exception as exc:
+            messagebox.showerror("设备列表", str(exc), parent=self)
 
     def _edit_device(self) -> None:
         key = self._selected_key()

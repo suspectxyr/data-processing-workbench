@@ -39,6 +39,16 @@ def check(name, cond, detail=""):
         print(f"FAIL {name}" + (f"  [{detail}]" if detail else ""))
 
 
+def _raises_cloud(fn) -> bool:
+    try:
+        fn()
+    except ac.CloudError:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="cloud147_")).resolve()
 
@@ -945,6 +955,125 @@ def main():
           and fcol.snapshot()["progress"][fkey]["phase"] == "error",
           (fdev.get("last_end_ts"), fdev.get("last_error")))
     fcol.shutdown()
+
+    # v2.13：云端设备列表 API（QueryProductList + QueryDevice）分页、脱敏与进度
+    lg = ac.AliyunGateway(ac.default_config())
+    lcalls = []
+
+    def _fake_list_post(action, product, params, allow_refresh=True):
+        lcalls.append((action, product, dict(params)))
+        if action == "QueryProductList":
+            if params["CurrentPage"] == 1:
+                return {
+                    "RequestId": "r1", "Code": "200", "Success": True,
+                    "Data": {
+                        "PageCount": 2, "PageSize": 100, "Total": 3,
+                        "List": {"ProductInfo": [
+                            {"ProductKey": "pkA", "ProductName": "产品A", "DeviceCount": 3},
+                            {"ProductKey": "pkB", "ProductName": "产品B", "DeviceCount": 0},
+                        ]},
+                    },
+                }
+            return {
+                "RequestId": "r2", "Code": "200", "Success": True,
+                "Data": {
+                    "PageCount": 2, "PageSize": 100, "Total": 3,
+                    "List": {"ProductInfo": {
+                        "ProductKey": "pkC", "ProductName": "产品C", "DeviceCount": 1}},
+                },
+            }
+        if action == "QueryDevice":
+            if params["ProductKey"] == "pkA":
+                if params["CurrentPage"] == 1:
+                    infos = [
+                        {"DeviceName": "DEV_A", "ProductKey": "pkA", "DeviceStatus": "ONLINE",
+                         "DeviceSecret": "SECRET_A"},
+                        {"DeviceName": "DEV_B", "ProductKey": "pkA", "DeviceStatus": "OFFLINE",
+                         "DeviceSecret": "SECRET_B"},
+                    ]
+                else:
+                    infos = [
+                        {"DeviceName": "DEV_C", "ProductKey": "pkA", "DeviceStatus": "ONLINE",
+                         "DeviceSecret": "SECRET_C"},
+                    ]
+                return {
+                    "RequestId": "d1", "PageSize": 100, "PageCount": 2, "Total": 3,
+                    "Page": params["CurrentPage"],
+                    "Data": {"DeviceInfo": infos},
+                }
+            if params["ProductKey"] == "pkC":
+                return {
+                    "RequestId": "d2", "PageSize": 100, "PageCount": 1, "Total": 1,
+                    "Page": 1,
+                    "Data": {"DeviceInfo": {
+                        "DeviceName": "DEV_D", "ProductKey": "pkC", "DeviceStatus": "UNACTIVE",
+                        "DeviceSecret": "SECRET_D"}},
+                }
+        raise AssertionError((action, product, params))
+
+    lg._api_post = _fake_list_post
+    lsteps = []
+    all_res = lg.list_all_devices(
+        "iot-test", "cn-shanghai",
+        progress=lambda i, t, c, label: lsteps.append((i, t, c, label)))
+    lproducts = all_res["products"]
+    ldevices = all_res["devices"]
+    check("list products pagination and metadata",
+          [p["product_key"] for p in lproducts] == ["pkA", "pkB", "pkC"]
+          and [p["device_count"] for p in lproducts] == [3, 0, 1]
+          and lproducts[2]["product_name"] == "产品C"
+          and [(c[0], c[1], c[2]["CurrentPage"]) for c in lcalls
+               if c[0] == "QueryProductList"]
+          == [("QueryProductList", "iot", 1), ("QueryProductList", "iot", 2)],
+          lproducts)
+    check("list devices pagination and skip empty product",
+          [(d["device"], d["product_key"], d["status"], d["product_name"]) for d in ldevices]
+          == [("DEV_A", "pkA", "ONLINE", "产品A"),
+              ("DEV_B", "pkA", "OFFLINE", "产品A"),
+              ("DEV_C", "pkA", "ONLINE", "产品A"),
+              ("DEV_D", "pkC", "UNACTIVE", "产品C")]
+          and not any(c[0] == "QueryDevice" and c[2].get("ProductKey") == "pkB" for c in lcalls),
+          ldevices)
+    check("list devices strips secrets",
+          all(set(d) == {"device", "product_key", "status", "product_name"} for d in ldevices)
+          and "SECRET" not in json.dumps(all_res, ensure_ascii=False),
+          [sorted(d) for d in ldevices])
+    check("list devices reports product progress",
+          lsteps == [(1, 3, 3, "产品A"), (2, 3, 3, "产品B"), (3, 3, 4, "产品C")], lsteps)
+    check("list devices validates instance and product",
+          _raises_cloud(lambda: lg.list_products("", "cn-shanghai"))
+          and _raises_cloud(lambda: lg.list_devices("iot-test", "cn-shanghai", "")),
+          lcalls)
+
+    class ListCollectorGw(FakeGw):
+        def __init__(self):
+            super().__init__()
+            self.list_args = None
+
+        def list_all_devices(self, instance_id, region_id, progress=None):
+            self.list_args = (instance_id, region_id)
+            if progress:
+                progress(1, 1, 1, "测试产品")
+            return {"products": [{"product_key": "pk", "product_name": "测试产品",
+                                  "device_count": 1}],
+                    "devices": [{"device": "DEV", "product_key": "pk",
+                                 "product_name": "测试产品", "status": "ONLINE"}]}
+
+    list_dir = tmp / "app_list"
+    list_dir.mkdir()
+    lcfg = ac.default_config()
+    lcfg.update({"instance_id": "iot-list", "region_id": "cn-shanghai"})
+    ac.save_config(list_dir, lcfg)
+    list_gw = ListCollectorGw()
+    lcol = ac.AliyunCollector(list_dir, gateway_factory=lambda _cfg: list_gw)
+    lres = lcol.list_all_devices()
+    check("collector lists cloud devices and logs event",
+          list_gw.list_args == ("iot-list", "cn-shanghai")
+          and len(lres["devices"]) == 1
+          and any("读取云端设备列表：1 个产品，1 台设备" in e["text"]
+                  for e in lcol.snapshot()["events"]),
+          lcol.snapshot()["events"])
+    lcol.shutdown()
 
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)

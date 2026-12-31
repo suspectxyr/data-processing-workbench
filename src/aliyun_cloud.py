@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.12）。
+"""阿里云物联网平台日志拉取（v2.13）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
 可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
 下次打开登录框自动提交并直接进入手机短信验证码阶段；不保存短信验证码；
 支持登录后手机短信验证码：软件内点击发送验证码并提交 6 位验证码完成登录。
+支持从云端读取全部产品与设备列表，在对话框中选择设备添加并立即拉取日志。
 发送验证码时忽略“请输入验证码”等页面校验提示，仅在真实失败时报错。
 登录成功后将阿里云 Cookie（含会话 Cookie）用 Windows 当前用户的 DPAPI 加密保存，
 下次启动自动恢复，关闭工作台再打开无需重复登录。
@@ -489,6 +490,15 @@ def _normalize_device(raw: dict, defaults: dict | None = None) -> dict:
 
 def _device_key(d: dict) -> str:
     return f"{str(d.get('product_key') or '').strip()}|{str(d.get('device') or '').strip().lower()}"
+
+
+def _dict_items(value: Any) -> list[dict]:
+    """把阿里云接口里可能为 dict/list/None 的数组字段规整为 dict 列表。"""
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, dict)]
+    return []
 
 
 def normalize_config(raw: dict | None) -> dict:
@@ -1989,6 +1999,124 @@ class AliyunGateway:
             self._refresh_template()
             return True
 
+    def list_products(self, instance_id: str, region_id: str, page_size: int = 100,
+                      progress: Callable[[int, int, int], None] | None = None) -> list[dict]:
+        """分页读取实例下全部产品（QueryProductList），仅返回产品元数据。"""
+        iid = str(instance_id or "").strip()
+        if not iid:
+            raise CloudError("请先设置实例 ID")
+        region = str(region_id or "").strip() or "cn-shanghai"
+        size = _to_int(page_size, 100, 1, 100)
+        items: list[dict] = []
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            data = self._api_post("QueryProductList", "iot", {
+                "IotInstanceId": iid,
+                "RegionId": region,
+                "PageSize": size,
+                "CurrentPage": page,
+            })
+            inner = data.get("Data") if isinstance(data.get("Data"), dict) else data
+            total_pages = _to_int(inner.get("PageCount"), 1, 1, 5000)
+            total = _to_int(inner.get("Total"), 0, 0)
+            if total and total_pages <= 1:
+                total_pages = max(1, (total + size - 1) // size)
+            lst = inner.get("List") if isinstance(inner.get("List"), dict) else inner
+            chunk = _dict_items(lst.get("ProductInfo") if isinstance(lst, dict) else None)
+            for prod in chunk:
+                pk = str(prod.get("ProductKey") or "").strip()
+                if not pk:
+                    continue
+                items.append({
+                    "product_key": pk,
+                    "product_name": str(prod.get("ProductName") or "").strip(),
+                    "node_type": str(prod.get("NodeType") or "").strip(),
+                    "device_count": _to_int(prod.get("DeviceCount"), 0, 0),
+                })
+            if progress is not None:
+                try:
+                    progress(page, total_pages, len(items))
+                except Exception:
+                    pass
+            if page >= total_pages or not chunk:
+                break
+            page += 1
+        return items
+
+    def list_devices(self, instance_id: str, region_id: str, product_key: str,
+                     page_size: int = 100,
+                     progress: Callable[[int, int, int], None] | None = None) -> list[dict]:
+        """分页读取某个产品下的全部设备（QueryDevice），不返回 DeviceSecret。"""
+        iid = str(instance_id or "").strip()
+        if not iid:
+            raise CloudError("请先设置实例 ID")
+        pk = str(product_key or "").strip()
+        if not pk:
+            raise CloudError("ProductKey 不能为空")
+        region = str(region_id or "").strip() or "cn-shanghai"
+        size = _to_int(page_size, 100, 1, 100)
+        items: list[dict] = []
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            data = self._api_post("QueryDevice", "iot", {
+                "IotInstanceId": iid,
+                "RegionId": region,
+                "ProductKey": pk,
+                "PageSize": size,
+                "CurrentPage": page,
+            })
+            total_pages = _to_int(data.get("PageCount"), 1, 1, 5000)
+            total = _to_int(data.get("Total"), 0, 0)
+            if total and total_pages <= 1:
+                total_pages = max(1, (total + size - 1) // size)
+            raw = data.get("Data")
+            inner = raw if isinstance(raw, dict) else {}
+            chunk = _dict_items(inner.get("DeviceInfo"))
+            if not chunk and isinstance(raw, list):
+                chunk = _dict_items(raw)
+            for dev in chunk:
+                name = str(dev.get("DeviceName") or "").strip()
+                if not name:
+                    continue
+                items.append({
+                    "device": name,
+                    "product_key": str(dev.get("ProductKey") or pk).strip(),
+                    "status": str(dev.get("DeviceStatus") or "").strip(),
+                })
+            if progress is not None:
+                try:
+                    progress(page, total_pages, len(items))
+                except Exception:
+                    pass
+            if page >= total_pages or not chunk:
+                break
+            page += 1
+        return items
+
+    def list_all_devices(self, instance_id: str, region_id: str, progress=None,
+                         product_page_size: int = 100,
+                         device_page_size: int = 100) -> dict:
+        """读取实例下全部产品与设备清单；只保留设备号/产品/在线状态。"""
+        products = self.list_products(instance_id, region_id, product_page_size)
+        devices: list[dict] = []
+        total = len(products)
+        for idx, prod in enumerate(products, start=1):
+            pk = str(prod.get("product_key") or "").strip()
+            pname = str(prod.get("product_name") or "").strip()
+            count = _to_int(prod.get("device_count"), 0, 0)
+            if pk and count > 0:
+                for dev in self.list_devices(instance_id, region_id, pk, device_page_size):
+                    dev["product_name"] = pname
+                    devices.append(dev)
+            if progress is not None:
+                try:
+                    progress(idx, total, len(devices), pname or pk)
+                except Exception:
+                    pass
+        return {"products": products, "devices": devices}
+
     def fetch_logs(self, instance_id: str, region_id: str, product_key: str,
                    device: str, start_ts: int, end_ts: int, page_size: int = 50,
                    progress: Callable[[int, int, int], None] | None = None) -> list[dict]:
@@ -3009,6 +3137,18 @@ class AliyunCollector:
         res = gw.verify_login_sms(code)
         if res.get("ok"):
             self.add_event("阿里云短信验证登录成功")
+        return res
+
+    def list_all_devices(self, progress=None) -> dict:
+        """读取云端实例的全部产品和设备，供设备列表对话框勾选。"""
+        gw = self._get_gateway()
+        cfg = self.config
+        res = gw.list_all_devices(
+            str(cfg.get("instance_id") or ""), str(cfg.get("region_id") or "cn-shanghai"),
+            progress=progress)
+        self.add_event(
+            f"读取云端设备列表：{len(res.get('products') or [])} 个产品，"
+            f"{len(res.get('devices') or [])} 台设备")
         return res
 
     def open_login(self) -> dict:
