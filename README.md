@@ -31,6 +31,7 @@ data-processing-workbench/
 - **④ 阿里云采集（v1.47 新增）**：
   - **按设备号拆分项目（v2.8）**：每台添加的设备会自动建立「阿里云采集 / 设备号」子项目，原始 JSON 与样本各存到对应子项目的 `数据/阿里云原始` 与 `数据库/振弦库.db`；旧版云根项目的数据会在首次启动时自动按设备迁移到对应子项目（设备子项目各自包含样本、板信息、应答、审计与原始文件，根项目保留公共备份）；迁移前自动备份根库和项目登记表，迁移可重复执行不会重复搬数据。
   - **批量添加设备（v2.8）**：点「批量添加…」，可一次粘贴多行设备号（也可粘贴「设备号 产品ProductKey [备注名]」，字段可用空格、Tab 或逗号分隔；每行可写「[ProductKey] 备注」；自动去重并跳过已存在设备），选择默认产品 ProductKey、周期、回溯与启用状态后一次加入，不必逐台填写。
+  - **长拉取进度与防重复（v2.10）**：开始拉取后设备列表实时显示“正在拉取 已处理/总数：新增消息、样本新增、跳过重复、解析错误”，并同步更新「最近拉取」时间与新增统计，不再等整轮回溯结束才更新；关闭工作台会中止后台拉取，不再重新连接或拉起 Chrome；同一 Windows 会话只允许运行一个工作台实例，重复启动会提示先关闭已打开的窗口。
   - 连接与全局参数移入右上角「⚙ 设置 → 阿里云采集（全局）」页：实例 ID、区域选择框、产品 ProductKey、Chrome 路径、专用配置目录、调试端口、并发、限速、默认周期/回溯、自动启动都在设置中统一修改；云采集主页只保留登录/检测、设备列表与事件日志。设备列表支持单台添加、批量添加、编辑、删除、启用/停用、立即拉取与定时采集。
   - 在软件内输入阿里云 RAM 用户或主账号的账号密码，通过后台无界面的专用 Chrome 完成登录（不打开浏览器窗口）；默认不保存账号密码或令牌，登录时可勾选「在本机加密保存账号密码」（v2.7）——仅保存到专用配置目录的 `aliyun_login.dat`（Windows 当前用户 DPAPI 加密），下次打开登录框自动填入并提交，直接进入短信验证码步骤；可点「清除已保存」删除；
   - 若账号登录后要求手机短信验证，弹窗内会显示「验证码」输入框与「发送验证码」按钮；输入手机收到的 6 位验证码并点「提交验证码」完成登录（v2.2）；发送验证码阶段忽略页面“不能为空”等输入校验提示（v2.9），只有点击「提交验证码」时才要求验证码非空且为 6 位数字；
@@ -60,7 +61,7 @@ data-processing-workbench/
 到本仓库 **Releases** 下载最新安装程序，例如：
 
 ```text
-DataProcessingWorkbench_Setup_v2.9.exe
+DataProcessingWorkbench_Setup_v2.10.exe
 ```
 
 安装后默认位于 `D:\数据处理工作台`。安装/覆盖只替换 `数据处理工作台.exe` 与 `_internal/`，不会覆盖：
@@ -124,7 +125,7 @@ python tests\smoke_v28.py
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
-  --distpath dist_app290 --workpath build_ws290 --specpath build_ws290 ^
+  --distpath dist_app2100 --workpath build_ws2100 --specpath build_ws2100 ^
   --paths src --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   --exclude-module scipy --exclude-module numba --exclude-module llvmlite ^
   src\数据处理工作台.py
@@ -133,12 +134,12 @@ pyinstaller --noconfirm --clean --windowed --name "数据处理工作台" ^
 安装器使用 `_payload.zip`（仅含 `数据处理工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app290\数据处理工作台\数据处理工作台.exe","dist_app290\数据处理工作台\_internal" ^
+Compress-Archive -Path "dist_app2100\数据处理工作台\数据处理工作台.exe","dist_app2100\数据处理工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "数据处理工作台_安装程序_v2.9" --distpath dist_setup290 ^
+  --name "数据处理工作台_安装程序_v2.10" --distpath dist_setup2100 ^
   packaging\安装器.py
 ```
 
@@ -157,6 +158,7 @@ pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
 
 ## 更新记录
 
+- **v2.10（2026-12-31）**：修复阿里云采集长时间回溯时界面一直显示旧“拉取 0”的问题——开始拉取即更新设备最近拉取时间与状态，并约每秒刷新“正在拉取 x/y…”进度与暂计新增消息/样本/跳过重复/解析错误，结束时写入最终统计；修复关闭工作台后后台拉取失败会重新连接并重启无界面 Chrome、导致旧进程继续运行的问题；增加 Windows 单实例互斥（同一会话只允许一个工作台窗口）；补充关闭后拒绝重连/重启、实时进度等回归测试。
 - **v2.9（2026-12-31）**：修复发送短信验证码时页面校验气泡“不能为空”被误判为发送失败的问题；发送验证码阶段忽略“不能为空”/“请输入验证码”等良性输入校验提示，验证码非空与 6 位数字格式只在点击「提交验证码」时校验；补充对应自测。
 - **v2.8（2026-12-30）**：阿里云采集按设备号建立子项目（`阿里云采集/<设备号>`，各自保存数据库、原始 JSON、审计与应答），旧版云根数据首次启动自动迁移并保留迁移前备份（约 20 秒，启动时显示等待提示）；设备列表新增「批量添加…」支持一次粘贴多台设备（设备号/ProductKey/备注，自动去重）；连接与全局参数移到「⚙ 设置 → 阿里云采集（全局）」；新增 `test_阿里云子项目.py` 与 `smoke_v28.py` 回归测试。
 - **v2.7（2026-12-30）**：登录弹窗新增「在本机加密保存账号密码（下次自动登录到验证码步骤）」——勾选且账号密码验证成功后，以 Windows 当前用户 DPAPI 加密保存到专用配置目录 `aliyun_login.dat`，下次打开登录框自动填入、提交并直接进入手机短信验证码阶段；可「清除已保存」；获取验证码时忽略“请输入验证码”等页面良性提示，仅在真实失败时提示；阿里云区域、并发/限速/周期等必要输入改为选择框；实时监测波特率、定时周期/发送间隔等改为选择框，定时采集支持指定具体时间点（日期+时分秒）或多少分钟后。新增 `smoke_v27.py` 回归。

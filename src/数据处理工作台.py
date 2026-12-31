@@ -33,7 +33,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.9 · 2026-12-31"
+APP_VERSION = "v2.10 · 2026-12-31"
 
 # 常用选项（选择框；旧配置里列表外的值也会自动补进候选项并保留）
 BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400",
@@ -9999,6 +9999,50 @@ class CloudTab(ttk.Frame):
             pass
 
 
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def _acquire_single_instance(mutex_name: str = r"Local\DataProcessingWorkbench.SingleInstance") -> bool:
+    """同一 Windows 会话内只允许一个工作台实例；返回 False 表示已有实例。"""
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True
+    if _SINGLE_INSTANCE_HANDLE:
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_bool
+        handle = k32.CreateMutexW(None, True, mutex_name)
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _SINGLE_INSTANCE_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+def _show_already_running() -> None:
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                       ctypes.c_wchar_p, ctypes.c_uint]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None,
+                           "数据处理工作台已经在运行，请先关闭已打开的窗口后再启动。",
+                           "数据处理工作台", 0x40)
+    except Exception:
+        pass
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="数据处理工作台")
@@ -10018,6 +10062,10 @@ def main() -> int:
 
     if args.db_import:
         return _batch_import(args.db_import)
+
+    if not _acquire_single_instance():
+        _show_already_running()
+        return 1
 
     app = App(demo=args.demo or None)
     if args.demo:

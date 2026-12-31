@@ -703,6 +703,110 @@ def main():
     check("sms send still raises real failure",
           "发送验证码失败" in hint_err and "网络异常" in hint_err, hint_err)
 
+    # 5.11) v2.10 关闭后不再重启 Chrome/继续拉取；长拉取期间实时更新进度
+    close_dir = tmp / "app_close"
+    close_dir.mkdir()
+    cfg_close = ac.default_config()
+    cfg_close.update({"instance_id": "iot-test", "devices": [
+        {"device": "04000000000341", "product_key": "g4mtQ5bcBrI",
+         "enabled": True, "interval_sec": 900, "lookback_min": 5}]})
+    ac.save_config(close_dir, cfg_close)
+    cg = ac.AliyunGateway(ac.default_config())
+    cg._close_cdp = lambda: None
+    cg.close()
+    close_api_err = ""
+    try:
+        cg._api_post("GetCustomerLog", "iot", {})
+    except ac.CloudError as exc:
+        close_api_err = str(exc)
+    check("gateway refuses api after close",
+          cg._closing and "采集已停止" in close_api_err, close_api_err)
+
+    cg2 = ac.AliyunGateway(ac.default_config())
+    attach_calls = []
+    cg2._ensure_template = lambda: None
+    cg2._close_cdp = lambda: None
+    cg2._attach = lambda: attach_calls.append(1)
+
+    def _closing_eval(*a, **k):
+        cg2._closing = True
+        raise OSError("socket closed")
+
+    cg2._eval = _closing_eval
+    retry_err = ""
+    try:
+        cg2._api_post("GetCustomerLog", "iot", {})
+    except ac.CloudError as exc:
+        retry_err = str(exc)
+    check("gateway does not reconnect after closing",
+          "采集已停止" in retry_err and not attach_calls, (retry_err, attach_calls))
+
+    cg3 = ac.AliyunGateway(ac.default_config())
+    cg3._closing = True
+    chrome_checked = []
+    cg3._chrome_up = lambda: chrome_checked.append(1) or False
+    chrome_err = ""
+    try:
+        cg3._ensure_chrome()
+    except ac.CloudError as exc:
+        chrome_err = str(exc)
+    check("gateway does not relaunch chrome after close",
+          "采集已停止" in chrome_err and not chrome_checked, chrome_err)
+
+    closed_coll = ac.AliyunCollector(close_dir)
+    keyz = ac._device_key(closed_coll.config["devices"][0])
+    closed_coll.shutdown()
+    get_err = poll_closed_err = trig_closed_err = ""
+    try:
+        closed_coll._get_gateway()
+    except ac.CloudError as exc:
+        get_err = str(exc)
+    try:
+        closed_coll.poll_device(keyz, gateway=EmptyGw())
+    except ac.CloudError as exc:
+        poll_closed_err = str(exc)
+    try:
+        closed_coll.trigger_now()
+    except ac.CloudError as exc:
+        trig_closed_err = str(exc)
+    check("collector refuses work after shutdown",
+          closed_coll._closed
+          and all("采集已停止" in s for s in (get_err, poll_closed_err, trig_closed_err)),
+          (get_err, poll_closed_err, trig_closed_err))
+
+    progress_dir = tmp / "app_progress"
+    progress_dir.mkdir()
+    ac.save_config(progress_dir, cfg_close)
+    pcol = ac.AliyunCollector(progress_dir)
+
+    class ProgressGw(FakeGw):
+        def __init__(self, owner):
+            super().__init__()
+            self.owner = owner
+            self.seen_notes = []
+            self.seen_pulls = []
+
+        def fetch_message(self, instance_id, region_id, message_id):
+            snap = self.owner.snapshot()["config"]["devices"][0]
+            self.seen_notes.append(str(snap.get("last_note") or ""))
+            self.seen_pulls.append(str(snap.get("last_pull") or ""))
+            return super().fetch_message(instance_id, region_id, message_id)
+
+    pg = ProgressGw(pcol)
+    pkey = ac._device_key(pcol.config["devices"][0])
+    pres = pcol.poll_device(pkey, gateway=pg)
+    final_cfg = pcol.snapshot()["config"]["devices"][0]
+    check("poll shows live progress during pull",
+          pres["fetched"] == 3 and len(pg.seen_notes) == 3
+          and all(n.startswith("正在拉取") for n in pg.seen_notes)
+          and "0/3" in pg.seen_notes[0] and all(pg.seen_pulls),
+          (pg.seen_notes, pg.seen_pulls))
+    check("poll writes final stats after completion",
+          str(final_cfg.get("last_note") or "").startswith("拉取 3")
+          and final_cfg.get("last_added") == 2 and final_cfg.get("last_fetched") == 3,
+          (final_cfg.get("last_note"), final_cfg.get("last_added")))
+    pcol.shutdown()
+
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)
     check("config persisted devices", len(cfg3["devices"]) == 1

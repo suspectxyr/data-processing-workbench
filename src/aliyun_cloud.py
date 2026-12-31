@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.9）。
+"""阿里云物联网平台日志拉取（v2.10）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
 可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
@@ -9,6 +9,7 @@
 登录成功后将阿里云 Cookie（含会话 Cookie）用 Windows 当前用户的 DPAPI 加密保存，
 下次启动自动恢复，关闭工作台再打开无需重复登录。
 手动立即拉取与定时拉取按设备互斥，避免同一设备并发拉取造成 MessageId 主键冲突。
+长回溯拉取时实时更新设备进度；关闭工作台后停止拉取且不再重连或重启 Chrome。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
 网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
@@ -1059,6 +1060,7 @@ class AliyunGateway:
         self._last_req = 0.0
         self._sms_frame_id: str | None = None
         self._session_authenticated = False
+        self._closing = False
 
     # ---- Chrome / CDP management ----
     def _base(self) -> str:
@@ -1117,6 +1119,8 @@ class AliyunGateway:
         time.sleep(0.5)
 
     def _launch_chrome(self) -> None:
+        if self._closing:
+            raise CloudError("采集已停止")
         exe = _find_chrome_exe(self.config)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         args = [
@@ -1157,6 +1161,8 @@ class AliyunGateway:
         )
 
     def _ensure_chrome(self) -> None:
+        if self._closing:
+            raise CloudError("采集已停止")
         if self._chrome_up():
             if not self._browser_is_headless():
                 # v1.47 由可见 Chrome 登录；升级后统一切换为后台无界面会话。
@@ -1653,6 +1659,8 @@ class AliyunGateway:
 
     def _api_post(self, action: str, product: str, params: dict, allow_refresh: bool = True) -> dict:
         with self._lock:
+            if self._closing:
+                raise CloudError("采集已停止")
             self._ensure_template()
             self._rate_wait()
             fields = dict((self._template or {}).get("fields") or {})
@@ -1677,6 +1685,8 @@ class AliyunGateway:
             except (TimeoutError, OSError, CloudError) as exc:
                 # 连接坏了就重连一次
                 self._close_cdp()
+                if self._closing:
+                    raise CloudError("采集已停止") from exc
                 if allow_refresh:
                     self._attach()
                     return self._api_post(action, product, params, allow_refresh=False)
@@ -2013,11 +2023,13 @@ class AliyunGateway:
 
     def close(self) -> None:
         with self._lock:
+            self._closing = True
             self._close_cdp()
 
     def shutdown_browser(self) -> None:
         """退出软件时先加密保存登录 Cookie，再关闭后台无界面 Chrome。"""
         with self._lock:
+            self._closing = True
             self._close_browser()
 
 # ---------------------------------------------------------------------------
@@ -2267,6 +2279,7 @@ class AliyunCollector:
         self._next_due: dict[str, float] = {}
         self._inflight: set[str] = set()
         self._running = False
+        self._closed = False
         self._events: list[dict] = []
         self._event_seq = 0
 
@@ -2329,6 +2342,8 @@ class AliyunCollector:
 
     def _get_gateway(self) -> AliyunGateway:
         with self._lock:
+            if self._closed:
+                raise CloudError("采集已停止")
             if self._gateway is None:
                 self._gateway = self._gateway_factory(self.config)
             return self._gateway
@@ -2415,6 +2430,8 @@ class AliyunCollector:
 
     def start(self) -> None:
         with self._lock:
+            if self._closed:
+                raise CloudError("采集已停止")
             if self._running:
                 return
             self.ensure_project()
@@ -2487,7 +2504,8 @@ class AliyunCollector:
         try:
             self.poll_device(key)
         except Exception as exc:
-            self.add_event(f"{dev.get('device')}: 拉取失败 {exc}")
+            if not self._closed:
+                self.add_event(f"{dev.get('device')}: 拉取失败 {exc}")
         finally:
             self._release_device(key)
 
@@ -2505,6 +2523,8 @@ class AliyunCollector:
 
     def trigger_now(self) -> bool:
         """非阻塞立即拉取所有启用设备（即使调度器未启动）。"""
+        if self._closed:
+            raise CloudError("采集已停止")
         self.ensure_project()
         with self._lock:
             keys = [_device_key(d) for d in self.config["devices"] if d.get("enabled", True)]
@@ -2526,7 +2546,8 @@ class AliyunCollector:
                 try:
                     self.poll_device(k)
                 except Exception as exc:
-                    self.add_event(f"{k.split('|')[-1]}: 手动拉取失败 {exc}")
+                    if not self._closed:
+                        self.add_event(f"{k.split('|')[-1]}: 手动拉取失败 {exc}")
                 finally:
                     self._release_device(k)
 
@@ -2543,6 +2564,8 @@ class AliyunCollector:
 
     def trigger_device(self, dev_key: str) -> bool:
         """非阻塞立即拉取单台设备（即使调度器未启动）。"""
+        if self._closed:
+            raise CloudError("采集已停止")
         if self._find_device(dev_key) is None:
             raise CloudError("设备不存在或已删除")
         self.ensure_project()
@@ -2554,7 +2577,8 @@ class AliyunCollector:
             try:
                 self.poll_device(dev_key)
             except Exception as exc:
-                self.add_event(f"{dev_key.split('|')[-1]}: 手动拉取失败 {exc}")
+                if not self._closed:
+                    self.add_event(f"{dev_key.split('|')[-1]}: 手动拉取失败 {exc}")
             finally:
                 self._release_device(dev_key)
 
@@ -2575,6 +2599,8 @@ class AliyunCollector:
         return None
 
     def _update_device_fields(self, key: str, **fields) -> None:
+        if self._closed:
+            return
         with self._lock:
             for d in self.config["devices"]:
                 if _device_key(d) == key:
@@ -2628,6 +2654,8 @@ class AliyunCollector:
 
     def poll_device(self, dev_key: str, gateway: AliyunGateway | None = None) -> dict:
         """拉取一个设备的一轮回溯窗口，返回统计；异常会记录到设备并抛出。"""
+        if self._closed:
+            raise CloudError("采集已停止")
         dev = self._find_device(dev_key)
         if dev is None:
             raise CloudError("设备不存在或已删除")
@@ -2652,6 +2680,11 @@ class AliyunCollector:
         try:
             conn = db.connect(str(db_path))
             _ensure_cloud_table(conn)
+            self._update_device_fields(
+                dev_key, last_pull=_local_now(), last_error="",
+                last_fetched=0, last_added=0,
+                last_note=f"正在拉取（回溯 {lookback} 分钟，获取日志列表）…")
+            self.add_event(f"{device}: 开始拉取（回溯 {lookback} 分钟）")
             logs = gw.fetch_logs(instance, region, product_key, device, start_ts, end_ts, 50)
             logs = [x for x in logs if isinstance(x, dict)]
             # 只处理本设备日志，防止接口返回旁路设备数据
@@ -2663,19 +2696,47 @@ class AliyunCollector:
                 filtered.append(item)
             logs = filtered
             fetched = len(logs)
+            total_logs = fetched
             mids: list[str] = []
             for item in logs:
                 mid = str(item.get("MessageId") or item.get("messageId") or "").strip()
                 if mid and mid not in mids:
                     mids.append(mid)
             existing = _existing_message_ids(conn, mids) if mids else set()
+            processed = 0
+            last_progress = 0.0
+
+            def report_progress(force: bool = False) -> None:
+                nonlocal last_progress
+                if self._closed:
+                    return
+                now_m = time.monotonic()
+                if not force and now_m - last_progress < 1.0:
+                    return
+                last_progress = now_m
+                extra = f"，控制帧 {control_frames}" if control_frames else ""
+                self._update_device_fields(
+                    dev_key, last_pull=_local_now(), last_error="",
+                    last_fetched=fetched, last_added=samples_new,
+                    last_note=(
+                        f"正在拉取 {processed}/{total_logs}：新增消息 {new_ids}，"
+                        f"样本新增 {samples_new}，跳过重复 {skipped_dup}，"
+                        f"解析错误 {parse_errors}{extra}"))
+
+            report_progress(True)
             for item in logs:
+                if self._closed:
+                    raise CloudError("采集已停止")
                 mid = str(item.get("MessageId") or item.get("messageId") or "").strip()
                 if not mid:
                     skipped_dup += 1
+                    processed += 1
+                    report_progress()
                     continue
                 if mid in existing:
                     skipped_dup += 1
+                    processed += 1
+                    report_progress()
                     continue
                 existing.add(mid)
                 # 列表项不含原始内容；必须按 MessageId 取详情
@@ -2731,6 +2792,8 @@ class AliyunCollector:
                         conn.commit()
                     except Exception:
                         conn.rollback()
+                    processed += 1
+                    report_progress()
                     continue
                 records = parsed.get("records") or []
                 if not records and parsed.get("control"):
@@ -2744,6 +2807,8 @@ class AliyunCollector:
                         conn.commit()
                     except Exception:
                         conn.rollback()
+                    processed += 1
+                    report_progress()
                     continue
                 board_no = parsed["board_no"]
                 full = parsed["board_full"]
@@ -2778,6 +2843,8 @@ class AliyunCollector:
                     except Exception:
                         pass
                     raise
+                processed += 1
+                report_progress()
             note_parts.append(f"拉取 {fetched}，新增消息 {new_ids}，样本新增 {samples_new}，"
                               f"跳过重复 {skipped_dup}，解析错误 {parse_errors}"
                               + (f"，控制帧 {control_frames}" if control_frames else ""))
@@ -2791,13 +2858,15 @@ class AliyunCollector:
                     "control_frames": control_frames}
         except LoginRequired as exc:
             error_text = str(exc)
-            self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
-            self.add_event(f"{device}: {error_text}")
+            if not self._closed:
+                self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
+                self.add_event(f"{device}: {error_text}")
             raise
         except Exception as exc:
             error_text = str(exc)
-            self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
-            self.add_event(f"{device}: 拉取异常 {error_text}")
+            if not self._closed:
+                self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
+                self.add_event(f"{device}: 拉取异常 {error_text}")
             raise
         finally:
             if conn is not None:
@@ -2850,6 +2919,15 @@ class AliyunCollector:
         return gw.open_login()
 
     def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            gw = self._gateway
+        if gw is not None:
+            # 先通知网关不要重连/重启 Chrome，避免等锁期间正在失败的请求重新拉起后台浏览器
+            try:
+                gw._closing = True
+            except Exception:
+                pass
         self.stop()
         gw = self._gateway
         with self._lock:
