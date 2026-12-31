@@ -640,6 +640,7 @@ def main():
     check("sms benign hints filtered",
           ac._is_benign_sms_hint("请输入验证码")
           and ac._is_benign_sms_hint("验证码不能为空")
+          and ac._is_benign_sms_hint("不能为空")
           and ac._is_benign_sms_hint("验证码已发送到手机")
           and not ac._is_benign_sms_hint("发送失败：网络异常")
           and not ac._is_benign_sms_hint("操作过于频繁，请稍后重试"))
@@ -678,6 +679,8 @@ def main():
 
     hint_ok = HintSmsGw("请输入验证码")
     res_hint_ok = hint_ok.send_login_sms()
+    hint_empty = HintSmsGw("不能为空")
+    res_hint_empty = hint_empty.send_login_sms()
     hint_bad = HintSmsGw("网络异常，请稍后重试")
     hint_err = ""
     try:
@@ -687,6 +690,16 @@ def main():
     check("sms send ignores benign validation text",
           bool(res_hint_ok.get("ok")) and hint_ok.feedback_calls >= 2,
           (res_hint_ok, hint_ok.feedback_calls))
+    check("sms send ignores bare empty-field validation",
+          bool(res_hint_empty.get("ok")) and hint_empty.feedback_calls >= 2,
+          (res_hint_empty, hint_empty.feedback_calls))
+    empty_code_err = ""
+    try:
+        ac.AliyunGateway(ac.default_config()).verify_login_sms("")
+    except ac.CloudError as exc:
+        empty_code_err = str(exc)
+    check("sms submit still requires code",
+          "请输入 6 位数字验证码" in empty_code_err, empty_code_err)
     check("sms send still raises real failure",
           "发送验证码失败" in hint_err and "网络异常" in hint_err, hint_err)
 
