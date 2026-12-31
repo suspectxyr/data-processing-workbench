@@ -363,6 +363,23 @@ try:
         except Exception:
             pass
 
+    # v2.12：进度条与百分比
+    key = work.cloud._device_key(tab.aliyun.snapshot()["config"]["devices"][0])
+    tab.aliyun._set_progress(key, "04000000000341", 45.0, "fetch", "已拉取 9/20 条")
+    tab._refresh_progress()
+    app.update()
+    assert abs(float(tab.progress_bar.cget("value")) - 45.0) < 0.01, tab.progress_bar.cget("value")
+    progress_text = tab.var_progress.get()
+    assert "04000000000341" in progress_text and "45.0%" in progress_text and "已拉取 9/20 条" in progress_text, progress_text
+    tab.aliyun._set_progress(key, "04000000000341", 0.0, "error", "拉取失败")
+    tab._refresh_progress()
+    assert tab.var_progress.get().endswith("失败"), tab.var_progress.get()
+    tab.aliyun._progress.clear()
+    tab._refresh_progress()
+    assert tab.var_progress.get() == "等待拉取", tab.var_progress.get()
+    assert str(tab.progress_bar.cget("mode")) == "determinate"
+    print("SMOKE v212 progress bar OK")
+
     print("tab:", tabs)
     print("tree:", tab.tree.item(kids[0], "values"))
     print("projects:", [p.get("name") for p in app.project_store.projects])

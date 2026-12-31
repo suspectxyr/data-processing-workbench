@@ -33,7 +33,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "数据处理工作台"
-APP_VERSION = "v2.11 · 2026-12-31"
+APP_VERSION = "v2.12 · 2026-12-31"
 
 # 常用选项（选择框；旧配置里列表外的值也会自动补进候选项并保留）
 BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400",
@@ -6543,7 +6543,7 @@ class SettingsDialog(tk.Toplevel):
         self.cv_profile = tk.StringVar(value=str(cfg.get("profile_dir") or ""))
         self.cv_port = tk.StringVar(value=str(cfg.get("port") or 9222))
         self.cv_conc = tk.StringVar(value=str(cfg.get("concurrency") or 2))
-        self.cv_rps = tk.StringVar(value=str(cfg.get("max_rps") or 2.0))
+        self.cv_rps = tk.StringVar(value=str(cfg.get("max_rps") or 8.0))
         self.cv_interval = tk.StringVar(value=str(cfg.get("interval_sec") or 300))
         self.cv_lookback = tk.StringVar(value=str(cfg.get("lookback_min") or 15))
         self.cv_auto = tk.BooleanVar(value=bool(cfg.get("auto_start", False)))
@@ -6607,7 +6607,7 @@ class SettingsDialog(tk.Toplevel):
         label(5, 2, "限速(次/秒)")
         self.cv_cb_rps = ttk.Combobox(
             p, textvariable=self.cv_rps,
-            values=_vals(["0.5", "1", "1.5", "2", "3", "4", "5", "8", "10"],
+            values=_vals(["0.5", "1", "1.5", "2", "3", "4", "5", "6", "7", "8", "10"],
                          self.cv_rps.get()),
             width=6, state="readonly")
         self.cv_cb_rps.grid(row=5, column=3, sticky="w", padx=(0, 10), pady=4)
@@ -6626,8 +6626,10 @@ class SettingsDialog(tk.Toplevel):
                          self.cv_lookback.get()),
             width=8, state="readonly")
         self.cv_cb_lookback.grid(row=6, column=1, sticky="w", pady=4)
-        tk.Label(p, text="账号密码登录、检测登录和设备清单仍在「④ 阿里云采集」页；保存后立即应用。",
-                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), anchor="w"
+        tk.Label(p, text="提速：每台设备首次按完整回溯窗口拉取，之后自动改为增量拉取（保留 120 秒重叠）；\n"
+                         "阿里云 QueryMessageInfo 官方 QPS 上限为 10 次/秒，默认 8 次/秒，如遇限流请调低。\n"
+                         "账号密码登录、检测登录和设备清单仍在「④ 阿里云采集」页；保存后立即应用。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), anchor="w", justify="left"
                  ).grid(row=7, column=0, columnspan=6, sticky="w", pady=(8, 0))
         p.columnconfigure(1, weight=1)
 
@@ -6661,6 +6663,8 @@ class SettingsDialog(tk.Toplevel):
             raise ValueError("并发要在 1~8 之间")
         if rps <= 0:
             raise ValueError("限速必须大于 0")
+        if rps > 10:
+            raise ValueError("限速不能超过 10 次/秒（阿里云接口上限）")
         if interval <= 0:
             raise ValueError("默认周期必须大于 0")
         if not 1 <= lookback <= 1440:
@@ -8787,7 +8791,8 @@ class CloudDeviceDialog(tk.Toplevel):
         ttk.Checkbutton(box, text="启用这台设备", variable=self.var_enabled
                         ).grid(row=5, column=1, sticky="w", padx=2, pady=(4, 8))
         tk.Label(box, text="设备号区分大小写（按阿里云实际 DeviceName 填写）；周期 5–86400 秒，回溯 1–1440 分钟。\n"
-                           "拉取窗口：最近 N 分钟，按 MessageId 去重，重复点立即拉取不会重复入库。",
+                           "拉取窗口：首次或增大回溯时拉取完整窗口，之后只增量拉取上次成功后的新消息\n"
+                           "（自动保留 120 秒重叠），按 MessageId 去重，重复点立即拉取不会重复入库。",
                  bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8), justify="left"
                  ).grid(row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 6))
 
@@ -8983,6 +8988,7 @@ class CloudTab(ttk.Frame):
         self._refresh_tree(force=True)
         self._refresh_events(force=True)
         self._refresh_buttons()
+        self._refresh_progress()
         self.after(900, self._tick)
         self.after(40, self._ui_poll)
 
@@ -9018,6 +9024,7 @@ class CloudTab(ttk.Frame):
             login_hint = "未检测登录；首次使用请点击「账号密码登录」"
         self.var_login_status = tk.StringVar(value=login_hint)
         self.var_running = tk.StringVar(value="定时采集：未启动")
+        self.var_progress = tk.StringVar(value="等待拉取")
         row3 = tk.Frame(top, bg=BG)
         row3.pack(fill="x", pady=(0, 2))
         ttk.Button(row3, text="账号密码登录", command=self._on_open_login).pack(side="left", padx=(0, 6))
@@ -9080,6 +9087,16 @@ class CloudTab(ttk.Frame):
         wrap.columnconfigure(0, weight=1)
         self.tree.bind("<Double-1>", lambda _e: self._edit_device())
 
+        prog_row = tk.Frame(dev_frame, bg=BG)
+        prog_row.pack(fill="x", padx=2, pady=(4, 2))
+        tk.Label(prog_row, text="拉取进度", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+        self.progress_bar = ttk.Progressbar(
+            prog_row, orient="horizontal", mode="determinate", maximum=100, value=0)
+        self.progress_bar.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        tk.Label(prog_row, textvariable=self.var_progress, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8), anchor="e").pack(side="right")
+
         ev_frame = tk.LabelFrame(
             self, text="云采集事件（原始报文 JSON 存档：阿里云采集/<设备号>/数据/阿里云原始/<MessageId>.json）",
             bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"), padx=6, pady=5)
@@ -9104,7 +9121,7 @@ class CloudTab(ttk.Frame):
         self.var_profile.set(cfg.get("profile_dir", ""))
         self.var_port.set(str(cfg.get("port", 9222)))
         self.var_conc.set(str(cfg.get("concurrency", 2)))
-        self.var_rps.set(str(cfg.get("max_rps", 2.0)))
+        self.var_rps.set(str(cfg.get("max_rps", 8.0)))
         self.var_g_interval.set(str(cfg.get("interval_sec", 300)))
         self.var_g_lookback.set(str(cfg.get("lookback_min", 15)))
         self.var_auto.set(bool(cfg.get("auto_start", False)))
@@ -9115,6 +9132,7 @@ class CloudTab(ttk.Frame):
         self._load_vars()
         self._refresh_buttons()
         self._refresh_tree()
+        self._refresh_progress()
         self._reload_projects_if_needed()
 
     def _known_product_keys(self) -> list[str]:
@@ -9160,7 +9178,7 @@ class CloudTab(ttk.Frame):
             "profile_dir": self.var_profile.get().strip(),
             "port": self._int_var(self.var_port, 9222),
             "concurrency": self._int_var(self.var_conc, 2),
-            "max_rps": self._float_var(self.var_rps, 2.0),
+            "max_rps": self._float_var(self.var_rps, 8.0),
             "interval_sec": self._int_var(self.var_g_interval, 300),
             "lookback_min": self._int_var(self.var_g_lookback, 15),
             "auto_start": bool(self.var_auto.get()),
@@ -9876,6 +9894,44 @@ class CloudTab(ttk.Frame):
             messagebox.showerror("打开目录", str(exc), parent=self)
 
     # ---------------- refresh ----------------
+    def _pick_progress(self, snap: dict) -> dict | None:
+        progs = snap.get("progress") or {}
+        if not isinstance(progs, dict) or not progs:
+            return None
+        sel = self._selected_key()
+        if sel and isinstance(progs.get(sel), dict):
+            return progs[sel]
+        for p in progs.values():
+            if isinstance(p, dict) and p.get("phase") in ("list", "fetch"):
+                return p
+        for d in (snap.get("config") or {}).get("devices", []):
+            key = cloud._device_key(d)
+            if isinstance(progs.get(key), dict):
+                return progs[key]
+        return next((p for p in progs.values() if isinstance(p, dict)), None)
+
+    def _refresh_progress(self, snap: dict | None = None) -> None:
+        try:
+            if snap is None:
+                snap = self.aliyun.snapshot()
+            p = self._pick_progress(snap)
+            if not p:
+                self.progress_bar.configure(value=0)
+                self.var_progress.set("等待拉取")
+                return
+            pct = max(0.0, min(100.0, float(p.get("percent") or 0.0)))
+            self.progress_bar.configure(value=pct)
+            dev = str(p.get("device") or "")
+            phase = str(p.get("phase") or "")
+            label = str(p.get("text") or "")
+            if phase == "error":
+                txt = f"{dev} · 失败" if dev else "失败"
+            else:
+                txt = f"{dev} · {pct:.1f}% · {label}".rstrip(" ·")
+            self.var_progress.set(txt)
+        except Exception:
+            pass
+
     def _refresh_tree(self, force: bool = False) -> None:
         try:
             snap = self.aliyun.snapshot()
@@ -9952,6 +10008,7 @@ class CloudTab(ttk.Frame):
     def _tick(self) -> None:
         try:
             self._refresh_tree()
+            self._refresh_progress()
             self._refresh_events()
             self._refresh_buttons()
         except Exception:

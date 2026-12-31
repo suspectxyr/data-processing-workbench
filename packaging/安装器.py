@@ -27,7 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "数据处理工作台"
-APP_VERSION = "2.11"
+APP_VERSION = "2.12"
 APP_EXE = "数据处理工作台.exe"
 PAYLOAD = "_payload.zip"
 UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"

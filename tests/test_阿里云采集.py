@@ -64,6 +64,13 @@ def main():
           and loaded["devices"][0]["product_key"] == "G4"
           and loaded["devices"][0]["interval_sec"] == 5
           and loaded["devices"][0]["lookback_min"] == 1440, loaded["devices"])
+    legacy = ac.normalize_config({"instance_id": "iot-test", "max_rps": 2.0, "devices": []})
+    chosen = ac.normalize_config({"max_rps": 2.0, "config_version": 2, "devices": []})
+    capped = ac.normalize_config({"max_rps": 99, "config_version": 2, "devices": []})
+    check("legacy max_rps migrates to 8", legacy["max_rps"] == 8.0
+          and legacy["config_version"] == 2 and chosen["max_rps"] == 2.0, (legacy, chosen))
+    check("max_rps capped at official 10 qps", capped["max_rps"] == 10.0
+          and loaded["devices"][0]["last_end_ts"] == 0, capped["max_rps"])
 
     # 2) 独立项目
     store, rec = ac.ensure_cloud_project(tmp, store)
@@ -848,6 +855,96 @@ def main():
           page_seen == [(1, 2, 2), (2, 2, 3)]
           and [x["MessageId"] for x in page_items] == ["p1", "p2", "p3"],
           (page_seen, page_items))
+
+    # v2.12：增量窗口、进度状态、回溯增大回退完整窗口、失败不推进窗口
+    inc_dir = tmp / "app_inc"
+    inc_dir.mkdir()
+    inc_cfg = ac.default_config()
+    inc_cfg.update({
+        "instance_id": "iot-test", "region_id": "cn-shanghai",
+        "devices": [{"device": "04000000000341", "product_key": "g4mtQ5bcBrI",
+                     "product_name": "pd04", "enabled": True,
+                     "interval_sec": 300, "lookback_min": 60}],
+    })
+    ac.save_config(inc_dir, inc_cfg)
+    icol = ac.AliyunCollector(inc_dir)
+    ikey = ac._device_key(icol.config["devices"][0])
+
+    class IncrGw(FakeGw):
+        def __init__(self, owner):
+            super().__init__()
+            self.owner = owner
+            self.windows = []
+            self.progress_seen = []
+        def fetch_logs(self, instance_id, region_id, product_key, device, start_ts, end_ts,
+                       page_size=50, progress=None):
+            self.windows.append((int(start_ts), int(end_ts)))
+            if progress:
+                progress(1, 2, 0)
+                self.progress_seen.append(dict(self.owner.snapshot()["progress"][ikey]))
+                progress(2, 2, 0)
+                self.progress_seen.append(dict(self.owner.snapshot()["progress"][ikey]))
+            return []
+
+    ig = IncrGw(icol)
+    t0 = int(time.time())
+    icol.poll_device(ikey, gateway=ig)
+    dev1 = icol.snapshot()["config"]["devices"][0]
+    check("incremental first poll uses full lookback",
+          abs(ig.windows[0][0] - (t0 - 3600)) <= 4
+          and ig.windows[0][1] >= t0
+          and dev1["last_end_ts"] == ig.windows[0][1]
+          and dev1["last_lookback_min"] == 60, (ig.windows, dev1.get("last_end_ts")))
+    check("list progress states",
+          len(ig.progress_seen) == 2
+          and ig.progress_seen[0]["phase"] == "list"
+          and abs(ig.progress_seen[0]["percent"] - 5.0) <= 0.05
+          and abs(ig.progress_seen[1]["percent"] - 10.0) <= 0.05,
+          ig.progress_seen)
+    prog_done = icol.snapshot()["progress"][ikey]
+    check("progress completes at 100 percent",
+          prog_done["phase"] == "done" and prog_done["percent"] == 100.0
+          and "已完成" in prog_done["text"], prog_done)
+    time.sleep(1.05)
+    icol.poll_device(ikey, gateway=ig)
+    dev2 = icol.snapshot()["config"]["devices"][0]
+    check("second poll uses incremental window",
+          ig.windows[1][0] == ig.windows[0][1] - 120
+          and ig.windows[1][1] > ig.windows[0][1]
+          and dev2["last_end_ts"] == ig.windows[1][1], ig.windows)
+    cfg_inc = icol.snapshot()["config"]
+    cfg_inc["devices"][0]["lookback_min"] = 120
+    icol.update_config(cfg_inc)
+    t3 = int(time.time())
+    icol.poll_device(ikey, gateway=ig)
+    check("increased lookback resets full window",
+          abs(ig.windows[2][0] - (t3 - 7200)) <= 4,
+          (ig.windows[2], t3 - 7200))
+    icol.shutdown()
+
+    fail_dir = tmp / "app_inc_fail"
+    fail_dir.mkdir()
+    ac.save_config(fail_dir, inc_cfg)
+    fcol = ac.AliyunCollector(fail_dir)
+    fkey = ac._device_key(fcol.config["devices"][0])
+
+    class FailIncrGw(FakeGw):
+        def fetch_logs(self, instance_id, region_id, product_key, device, start_ts, end_ts,
+                       page_size=50, progress=None):
+            return [{"MessageId": "fail-1", "DeviceName": "04000000000341"}]
+        def fetch_message(self, instance_id, region_id, message_id):
+            raise ac.CloudError("模拟详情失败")
+
+    try:
+        fcol.poll_device(fkey, gateway=FailIncrGw())
+    except ac.CloudError:
+        pass
+    fdev = fcol.snapshot()["config"]["devices"][0]
+    check("failed poll does not advance window",
+          fdev["last_end_ts"] == 0 and fdev["last_error"] == "模拟详情失败"
+          and fcol.snapshot()["progress"][fkey]["phase"] == "error",
+          (fdev.get("last_end_ts"), fdev.get("last_error")))
+    fcol.shutdown()
 
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)

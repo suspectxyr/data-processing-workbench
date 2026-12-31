@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.11）。
+"""阿里云物联网平台日志拉取（v2.12）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
 可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
@@ -11,6 +11,9 @@
 手动立即拉取与定时拉取按设备互斥，避免同一设备并发拉取造成 MessageId 主键冲突。
 长回溯拉取时实时更新设备进度；关闭工作台后停止拉取且不再重连或重启 Chrome。
 获取日志列表阶段按页显示“正在获取日志列表 第 X/Y 页，已获取 N 条”。
+拉取进度条/百分比：列表阶段 0~10%、逐条消息阶段 10~100%；
+成功拉取后记录结束时间，下一轮默认做增量窗口（重叠 2 分钟），失败不推进；
+默认限速 8 次/秒（旧默认 2 自动迁移），上限为 QueryMessageInfo 的 10 QPS。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
 网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
@@ -417,6 +420,7 @@ def _cookie_to_cdp_param(cookie: dict) -> dict:
 
 def default_config() -> dict:
     return {
+        "config_version": 2,
         "instance_id": "",
         "region_id": "cn-shanghai",
         "product_key": "",
@@ -426,7 +430,7 @@ def default_config() -> dict:
         "profile_dir": default_profile_dir(),
         "port": 9222,
         "concurrency": 2,
-        "max_rps": 2.0,
+        "max_rps": 8.0,
         "auto_start": False,
         "interval_sec": 300,
         "lookback_min": 15,
@@ -478,6 +482,8 @@ def _normalize_device(raw: dict, defaults: dict | None = None) -> dict:
         d[key] = str(d.get(key) or "")
     d["last_added"] = _to_int(d.get("last_added"), 0, 0)
     d["last_fetched"] = _to_int(d.get("last_fetched"), 0, 0)
+    d["last_end_ts"] = _to_int(d.get("last_end_ts"), 0, 0)
+    d["last_lookback_min"] = _to_int(d.get("last_lookback_min"), 0, 0, 1440)
     return d
 
 
@@ -487,8 +493,18 @@ def _device_key(d: dict) -> str:
 
 def normalize_config(raw: dict | None) -> dict:
     cfg = default_config()
+    legacy_rps = 2.0
+    legacy_version = 0
     if isinstance(raw, dict):
+        legacy_rps = _to_float(raw.get("max_rps"), 2.0, 0.1, 10.0)
+        legacy_version = _to_int(raw.get("config_version"), 0, 0)
         cfg.update({k: v for k, v in raw.items() if k != "devices"})
+    # v2.12：旧版默认限速 2 次/秒且没有 config_version；首次加载自动迁移到
+    # 官方接口允许的更高默认值 8 次/秒。用户主动选择 2 后（新版本会写
+    # config_version=2）不再被覆盖。
+    if legacy_version < 2 and abs(legacy_rps - 2.0) < 1e-9:
+        cfg["max_rps"] = 8.0
+    cfg["config_version"] = 2
     cfg["instance_id"] = str(cfg.get("instance_id") or "").strip()
     cfg["region_id"] = str(cfg.get("region_id") or "cn-shanghai").strip() or "cn-shanghai"
     cfg["product_key"] = str(cfg.get("product_key") or "").strip()
@@ -498,7 +514,7 @@ def normalize_config(raw: dict | None) -> dict:
     cfg["profile_dir"] = str(cfg.get("profile_dir") or default_profile_dir()).strip() or default_profile_dir()
     cfg["port"] = _to_int(cfg.get("port"), 9222, 1024, 65535)
     cfg["concurrency"] = _to_int(cfg.get("concurrency"), 2, 1, 8)
-    cfg["max_rps"] = _to_float(cfg.get("max_rps"), 2.0, 0.1, 20.0)
+    cfg["max_rps"] = _to_float(cfg.get("max_rps"), 8.0, 0.1, 10.0)
     cfg["auto_start"] = bool(cfg.get("auto_start", False))
     cfg["interval_sec"] = _to_int(cfg.get("interval_sec"), 300, 5, 86400)
     cfg["lookback_min"] = _to_int(cfg.get("lookback_min"), 15, 1, 1440)
@@ -1652,7 +1668,7 @@ class AliyunGateway:
             self._refresh_template()
 
     def _rate_wait(self) -> None:
-        min_gap = 1.0 / max(0.1, float(self.config.get("max_rps") or 2.0))
+        min_gap = 1.0 / max(0.1, float(self.config.get("max_rps") or 8.0))
         wait = min_gap - (time.monotonic() - self._last_req)
         if wait > 0:
             time.sleep(wait)
@@ -2289,6 +2305,7 @@ class AliyunCollector:
         self._closed = False
         self._events: list[dict] = []
         self._event_seq = 0
+        self._progress: dict[str, dict] = {}
 
     # ---- events/status ----
     def add_event(self, text: str) -> None:
@@ -2309,8 +2326,27 @@ class AliyunCollector:
                 "running": self._running,
                 "events": list(self._events[-120:]),
                 "inflight": sorted(self._inflight),
+                "progress": {k: dict(v) for k, v in self._progress.items()},
                 "db_path": str(self._db_path or ""),
                 "raw_dir": str(self._raw_dir or ""),
+            }
+
+    def _set_progress(self, dev_key: str, device: str, percent: float,
+                      phase: str, text: str) -> None:
+        """更新单台设备的拉取进度（内存态，供 UI 每秒读取）。"""
+        if self._closed:
+            return
+        with self._lock:
+            try:
+                pct = max(0.0, min(100.0, float(percent)))
+            except (TypeError, ValueError):
+                pct = 0.0
+            self._progress[dev_key] = {
+                "key": dev_key,
+                "device": str(device or ""),
+                "percent": round(pct, 2),
+                "phase": str(phase),
+                "text": str(text),
             }
 
     # ---- config ----
@@ -2343,6 +2379,9 @@ class AliyunCollector:
             for k in list(self._next_due):
                 if k not in keys:
                     self._next_due.pop(k, None)
+            for k in list(self._progress):
+                if k not in keys:
+                    self._progress.pop(k, None)
             for d in cfg["devices"]:
                 self._next_due.setdefault(_device_key(d), time.time())
         return cfg
@@ -2677,8 +2716,21 @@ class AliyunCollector:
         gw = gateway or self._get_gateway()
         now = time.time()
         lookback = _to_int(dev.get("lookback_min"), 15, 1, 1440)
-        start_ts = int(now - lookback * 60)
-        end_ts = int(now) + 1
+        now_ts = int(now)
+        full_start_ts = now_ts - lookback * 60
+        end_ts = now_ts + 1
+        start_ts = full_start_ts
+        incremental = False
+        last_end_ts = _to_int(dev.get("last_end_ts"), 0, 0)
+        last_lookback = _to_int(dev.get("last_lookback_min"), 0, 0, 1440)
+        if (last_end_ts > 0 and last_end_ts <= now_ts + 5
+                and (last_lookback <= 0 or lookback <= last_lookback)):
+            # 增量：从上次成功窗口的 end_ts 往前重叠 2 分钟，避免边界漏消息；
+            # 回溯时间改大时自动退回完整窗口，避免漏掉用户要求的更早数据。
+            start_ts = max(full_start_ts, last_end_ts - 120)
+            if start_ts >= end_ts:
+                start_ts = max(full_start_ts, now_ts - 60)
+            incremental = True
         fetched = new_ids = skipped_dup = parse_errors = samples_new = control_frames = 0
         error_text = ""
         note_parts: list[str] = []
@@ -2687,19 +2739,28 @@ class AliyunCollector:
         try:
             conn = db.connect(str(db_path))
             _ensure_cloud_table(conn)
+            self._set_progress(dev_key, device, 0.0, "list", "准备获取日志列表")
             self._update_device_fields(
                 dev_key, last_pull=_local_now(), last_error="",
                 last_fetched=0, last_added=0,
-                last_note=f"正在拉取（回溯 {lookback} 分钟，获取日志列表）…")
-            self.add_event(f"{device}: 开始拉取（回溯 {lookback} 分钟）")
+                last_note=f"正在拉取（{'增量' if incremental else f'回溯 {lookback} 分钟'}，获取日志列表）…")
+            if incremental:
+                self.add_event(f"{device}: 开始增量拉取（回溯基准 {lookback} 分钟）")
+            else:
+                self.add_event(f"{device}: 开始拉取（回溯 {lookback} 分钟）")
             last_list_progress = 0.0
 
             def report_log_list(page: int, pages: int, count: int) -> None:
                 nonlocal last_list_progress
                 if self._closed:
                     return
+                pages = max(1, int(pages or 1))
+                page = max(1, min(int(page or 1), pages))
+                self._set_progress(
+                    dev_key, device, 10.0 * page / pages, "list",
+                    f"日志列表 {page}/{pages} 页")
                 now_m = time.monotonic()
-                if now_m - last_list_progress < 0.25 and page < pages:
+                if now_m - last_list_progress < 0.5 and page < pages:
                     return
                 last_list_progress = now_m
                 self._update_device_fields(
@@ -2737,6 +2798,13 @@ class AliyunCollector:
                 if not force and now_m - last_progress < 1.0:
                     return
                 last_progress = now_m
+                if total_logs <= 0:
+                    pct = 100.0
+                else:
+                    pct = 10.0 + 90.0 * processed / max(1, total_logs)
+                self._set_progress(
+                    dev_key, device, pct, "fetch",
+                    f"已拉取 {processed}/{total_logs} 条")
                 extra = f"，控制帧 {control_frames}" if control_frames else ""
                 self._update_device_fields(
                     dev_key, last_pull=_local_now(), last_error="",
@@ -2874,7 +2942,11 @@ class AliyunCollector:
             self._update_device_fields(
                 dev_key, last_pull=_local_now(), last_success=_local_now(),
                 last_fetched=fetched, last_added=samples_new, last_error="",
-                last_note="；".join(note_parts))
+                last_note="；".join(note_parts), last_end_ts=end_ts,
+                last_lookback_min=lookback)
+            self._set_progress(
+                dev_key, device, 100.0, "done",
+                f"已完成（新增消息 {new_ids}，样本新增 {samples_new}）")
             self.add_event(f"{device}: {'；'.join(note_parts)}")
             return {"fetched": fetched, "new_messages": new_ids, "samples_new": samples_new,
                     "skipped_dup": skipped_dup, "parse_errors": parse_errors,
@@ -2883,12 +2955,14 @@ class AliyunCollector:
             error_text = str(exc)
             if not self._closed:
                 self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
+                self._set_progress(dev_key, device, 0.0, "error", "拉取失败：登录失效")
                 self.add_event(f"{device}: {error_text}")
             raise
         except Exception as exc:
             error_text = str(exc)
             if not self._closed:
                 self._update_device_fields(dev_key, last_pull=_local_now(), last_error=error_text)
+                self._set_progress(dev_key, device, 0.0, "error", "拉取失败")
                 self.add_event(f"{device}: 拉取异常 {error_text}")
             raise
         finally:
