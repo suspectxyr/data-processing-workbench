@@ -129,7 +129,8 @@ def main():
         def __init__(self):
             self.log_calls = 0
             self.msg_calls = []
-        def fetch_logs(self, instance_id, region_id, product_key, device, start_ts, end_ts, page_size=50):
+        def fetch_logs(self, instance_id, region_id, product_key, device, start_ts, end_ts,
+                       page_size=50, progress=None):
             self.log_calls += 1
             return list(logs)
         def fetch_message(self, instance_id, region_id, message_id):
@@ -785,6 +786,17 @@ def main():
             self.owner = owner
             self.seen_notes = []
             self.seen_pulls = []
+            self.list_notes = []
+
+        def fetch_logs(self, instance_id, region_id, product_key, device, start_ts, end_ts,
+                       page_size=50, progress=None):
+            if progress:
+                progress(1, 3, 2)
+                self.list_notes.append(str(self.owner.snapshot()["config"]["devices"][0].get("last_note") or ""))
+                progress(3, 3, 3)
+                self.list_notes.append(str(self.owner.snapshot()["config"]["devices"][0].get("last_note") or ""))
+            return super().fetch_logs(instance_id, region_id, product_key, device,
+                                      start_ts, end_ts, page_size, progress)
 
         def fetch_message(self, instance_id, region_id, message_id):
             snap = self.owner.snapshot()["config"]["devices"][0]
@@ -801,11 +813,41 @@ def main():
           and all(n.startswith("正在拉取") for n in pg.seen_notes)
           and "0/3" in pg.seen_notes[0] and all(pg.seen_pulls),
           (pg.seen_notes, pg.seen_pulls))
+    check("poll shows log-list page progress",
+          len(pg.list_notes) == 2
+          and all(n.startswith("正在获取日志列表") for n in pg.list_notes)
+          and "1/3" in pg.list_notes[0] and "已获取 2 条" in pg.list_notes[0]
+          and "3/3" in pg.list_notes[1] and "已获取 3 条" in pg.list_notes[1],
+          pg.list_notes)
     check("poll writes final stats after completion",
           str(final_cfg.get("last_note") or "").startswith("拉取 3")
           and final_cfg.get("last_added") == 2 and final_cfg.get("last_fetched") == 3,
           (final_cfg.get("last_note"), final_cfg.get("last_added")))
     pcol.shutdown()
+
+    # v2.11：fetch_logs 分页回调
+    class PageGw(ac.AliyunGateway):
+        def __init__(self):
+            super().__init__(ac.default_config())
+            self.calls = 0
+
+        def _api_post(self, action, service, params):
+            self.calls += 1
+            if self.calls == 1:
+                return {"CustomerLog": {"TotalPage": 2, "Logs": {"CustomerLogItem": [
+                    {"MessageId": "p1"}, {"MessageId": "p2"}]}}}
+            return {"CustomerLog": {"TotalPage": 2, "Logs": {"CustomerLogItem": [
+                {"MessageId": "p3"}]}}}
+
+    page_gw = PageGw()
+    page_seen = []
+    page_items = page_gw.fetch_logs(
+        "iot-test", "cn-shanghai", "g4mt", "dev", 1, 2, 50,
+        progress=lambda p, t, n: page_seen.append((p, t, n)))
+    check("fetch_logs reports page progress",
+          page_seen == [(1, 2, 2), (2, 2, 3)]
+          and [x["MessageId"] for x in page_items] == ["p1", "p2", "p3"],
+          (page_seen, page_items))
 
     # 6) 配置更新保留设备状态、不丢已保存配置
     cfg3 = ac.load_config(app_dir)

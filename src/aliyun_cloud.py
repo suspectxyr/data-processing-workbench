@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""阿里云物联网平台日志拉取（v2.10）。
+"""阿里云物联网平台日志拉取（v2.11）。
 
 通过本机 Chrome 的无界面 CDP 会话登录并复用控制台登录状态；默认不保存账号密码/令牌，
 可选在登录时用 Windows 当前用户的 DPAPI 加密后保存账号密码到专用配置目录的 aliyun_login.dat，
@@ -10,6 +10,7 @@
 下次启动自动恢复，关闭工作台再打开无需重复登录。
 手动立即拉取与定时拉取按设备互斥，避免同一设备并发拉取造成 MessageId 主键冲突。
 长回溯拉取时实时更新设备进度；关闭工作台后停止拉取且不再重连或重启 Chrome。
+获取日志列表阶段按页显示“正在获取日志列表 第 X/Y 页，已获取 N 条”。
 定时调用控制台日志接口（GetCustomerLog + QueryMessageInfo），原始报文留档，
 支持保留 DeviceName 大小写、PD01 的 3 字节通讯模块前缀、0x31/0xE1 数据帧和
 网关批量加速度帧，解析后写入独立项目「阿里云采集」的分类型样本表。
@@ -1973,7 +1974,8 @@ class AliyunGateway:
             return True
 
     def fetch_logs(self, instance_id: str, region_id: str, product_key: str,
-                   device: str, start_ts: int, end_ts: int, page_size: int = 50) -> list[dict]:
+                   device: str, start_ts: int, end_ts: int, page_size: int = 50,
+                   progress: Callable[[int, int, int], None] | None = None) -> list[dict]:
         """分页拉取 GetCustomerLog，返回全部日志项（列表项不含原始 MessageContent）。"""
         items: list[dict] = []
         page = 1
@@ -2002,6 +2004,11 @@ class AliyunGateway:
             if not chunk:
                 break
             items.extend(x for x in chunk if isinstance(x, dict))
+            if progress is not None:
+                try:
+                    progress(page, total_pages, len(items))
+                except Exception:
+                    pass
             if page >= total_pages:
                 break
             page += 1
@@ -2685,7 +2692,23 @@ class AliyunCollector:
                 last_fetched=0, last_added=0,
                 last_note=f"正在拉取（回溯 {lookback} 分钟，获取日志列表）…")
             self.add_event(f"{device}: 开始拉取（回溯 {lookback} 分钟）")
-            logs = gw.fetch_logs(instance, region, product_key, device, start_ts, end_ts, 50)
+            last_list_progress = 0.0
+
+            def report_log_list(page: int, pages: int, count: int) -> None:
+                nonlocal last_list_progress
+                if self._closed:
+                    return
+                now_m = time.monotonic()
+                if now_m - last_list_progress < 0.25 and page < pages:
+                    return
+                last_list_progress = now_m
+                self._update_device_fields(
+                    dev_key, last_pull=_local_now(), last_error="",
+                    last_note=f"正在获取日志列表 {page}/{pages}：已获取 {count} 条…")
+
+            logs = gw.fetch_logs(
+                instance, region, product_key, device, start_ts, end_ts, 50,
+                progress=report_log_list)
             logs = [x for x in logs if isinstance(x, dict)]
             # 只处理本设备日志，防止接口返回旁路设备数据
             filtered = []
